@@ -255,13 +255,13 @@ public class ElytraControl extends Module {
     private final Setting<Double> motionLerpArgument = sg.add(new DoubleSetting.Builder()
         .name("起步平滑")
         .description("1.0=不平滑（瞬间到量程）；小于 1 时本 tick 速度向上一 tick 过渡，消掉起飞/转向瞬间的方向跳变（反作弊最敏感的就是速度突变）。范围 0–1。")
-        .defaultValue(0.35).min(0.0).max(1.0).sliderMin(0.0).sliderMax(1.0)
+        .defaultValue(1.0).min(0.0).max(1.0).sliderMin(0.0).sliderMax(1.0)
         .build());
 
     private final Setting<Boolean> horizontalNoGravity = sg.add(new BoolSetting.Builder()
         .name("水平无重力")
-        .description("兼容旧配置；服务器权威模式下已停用。客户端单方面 noGravity 不会被服务端采用，只会造成预测分叉和位置校正。")
-        .defaultValue(false)
+        .description("接近水平飞行且不在地面时，本 tick 临时关掉重力；服务端发送的位置/速度校正仍会完整接受。")
+        .defaultValue(true)
         .build());
 
     private final Setting<Double> pullupAngle = sg.add(new DoubleSetting.Builder()
@@ -796,8 +796,7 @@ public class ElytraControl extends Module {
         Vec3d realVector = wayVector.multiply(amount);
 
         // ---------- 3. 起步平滑 ----------
-        // 服务端按连续物理预测；每拍最多收敛 35%，避免角点和收速造成瞬时方向突变。
-        double lerpArg = Math.min(0.35, motionLerpArgument.get());
+        double lerpArg = motionLerpArgument.get();
         if (lerpArg != 1.0
             && lastVelocity != null
             && lastVelocity.lengthSquared() > 0.01 * amount * amount) {
@@ -842,9 +841,14 @@ public class ElytraControl extends Module {
             lastVelocity = realVector;
         }
 
-        // ---------- 5. 服务器权威模式：禁止客户端单方面 noGravity ----------
-        // 服务端仍按滑翔重力模拟；客户端偷偷关闭重力会让两边从本拍开始分叉。
-        // 保留 noGravitySet/noGravityPrev 字段仅用于清理历史配置留下的残留状态。
+        // ---------- 5. 水平无重力 ----------
+        if (Math.abs(realVector.y) <= 0.01 && horizontalNoGravity.get() && !player.isOnGround()) {
+            if (!noGravitySet) {
+                noGravityPrev = player.hasNoGravity();
+                noGravitySet = true;
+            }
+            player.setNoGravity(true);
+        }
 
         // ---------- 5b. ★烟花推进（2.1.7，照抄 SFH `motionMode == FIRE_WORKS` 分支）----------
         // SFH 原码：FIRE_WORKS 时 `packetMotion = false; shouldCheckRocket = true;`

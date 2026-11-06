@@ -65,11 +65,8 @@ public final class ElytraControlLaw {
      */
     public boolean cancelTravelOnHover = false;
     /** = 模块「水平无重力」，默认开。 */
-    /**
-     * ★2.6.264：平飞不得再使用客户端单方面 noGravity。
-     * 服务端看不到该状态，会继续按滑翔重力模拟；两边预测从第一拍就分叉。
-     */
-    public boolean horizontalNoGravity = false;
+    /** 恢复 2.6.262 实测稳定的水平无重力语义；服务端校正仍会完整接收。 */
+    public boolean horizontalNoGravity = true;
     /** = 模块「自动切换到烟花」，默认开。 */
     public boolean fireworkAutoSwap = true;
     /** = 模块「烟花间隔(tick)」，默认 10。 */
@@ -77,8 +74,8 @@ public final class ElytraControlLaw {
     /** = 模块「火箭有效额外tick」，默认 3（SFH {@code rocketExtraEffectiveTicks} 默认值）。 */
     public int fireworkExtraTicks = 3;
     /** = 模块「起步平滑」，1.0 = 不平滑（出厂默认）。 */
-    /** 每拍最多向目标方向收敛 35%，避免拐点/收速时瞬时改向。 */
-    public double lerpArgument = 0.35;
+    /** 1.0 = 直接按目标方向和速度注入，恢复 2.6.262 的飞行语义。 */
+    public double lerpArgument = 1.0;
     /**
      * 日志前缀。★2026-09-25（2.2.8）：本律现在被「开箱测试」和「古城飞行」两个模块共用，
      * 原来写死的 {@code [开箱测试][鞘翅律]} 会让人以为古城飞行在跑开箱测试 —— 改成可设置，
