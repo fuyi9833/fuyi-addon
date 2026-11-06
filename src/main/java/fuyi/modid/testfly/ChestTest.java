@@ -689,7 +689,7 @@ public class ChestTest extends Module {
      *  落到 ≈0°，律注入的横向分量不再是 0（中途段 pitch=±90 时数学上恒为 0），横向速度攒到 1.073，
      *  两条会话 0 箱、全被服务端拽走跳过。⇒ 拆出去的部分全部并回中途那一条，门槛还原 0.3 / 0.8。 */
     private static final double OPEN_ARRIVE_MAX_H = 0.3;
-    private static final double OPEN_ARRIVE_MAX_V = 0.8;
+    private static final double OPEN_ARRIVE_MAX_V = 0.35;
     /**
      * ★2.6.47「到点就停」用的注入速度（格/下）：**刚好是每下那点重力**（实测 0.08）。
      *
@@ -772,7 +772,9 @@ public class ChestTest extends Module {
     private static final int OPEN_ARRIVE_GATE_TICKS = 40;
     /** ★2.6.43 修问题6「被拽回处理」：被服务端校正后，人离**剩余路径折线** ≤此值（格）就续飞
      *  当前路径，不整段 releaseDropState()+beginLeg() 重规划重进近（走廊侧向 ±2 → 容差给 4 格）。 */
-    private static final double SETBACK_CONTINUE_MAX_OFF = 2.0;
+    private static final double SETBACK_CONTINUE_MAX_OFF = 0.75;
+    /** 校正幅度本身也必须小；位置重新贴近折线不代表被打断的轨迹连续。 */
+    private static final double SETBACK_CONTINUE_MAX_DIST = 1.0;
     /** ★2.3.39：竖直进来的拐点，"高度上也到了"的容差（格）——超过它就继续飞这一段，不再算到点。 */
     private static final double VERT_ARRIVE_TOL = 0.25;
     /** ★2.3.39：同一个拐点"横向已到、高度差补不下来"的兜底 tick（被方块顶住时放行，绝不卡死）。 */
@@ -1438,15 +1440,21 @@ public class ChestTest extends Module {
                 //   （注入无效 6 tick / 贴墙磨 60 / 掉高 / 卡住 / 600 tick 超时）。
                 double off = phase == Phase.FLY && waypoints != null && !waypoints.isEmpty()
                     ? distToRemainingPath(mc.player.getPos()) : Double.MAX_VALUE;
-                if (off <= SETBACK_CONTINUE_MAX_OFF) {
+                if (off <= SETBACK_CONTINUE_MAX_OFF
+                        && engine.lastSetbackDist <= SETBACK_CONTINUE_MAX_DIST) {
                     segNoProgress = 0;
                     segBestDist = Double.MAX_VALUE;
                     noMoveTicks = 0;
                     System.out.println(logTag + " 静止同步结束 → 人离剩余路径 "
                         + String.format("%.2f", off) + " 格（≤" + SETBACK_CONTINUE_MAX_OFF
-                        + " 格）→ 续飞当前路径（不重新规划、不重新进近）");
+                        + " 格），校正 " + String.format("%.2f", engine.lastSetbackDist)
+                        + " 格（≤" + SETBACK_CONTINUE_MAX_DIST
+                        + " 格）→ 续飞当前路径");
                 } else {
-                    System.out.println(logTag + " 静止同步结束 → 重新进近这一箱（从当前位置重新规划，不抬升换路）");
+                    System.out.println(logTag + " 静止同步结束 → 校正超出连续性阈值（路径偏移 "
+                        + String.format("%.2f", off) + " 格，最近校正 "
+                        + String.format("%.2f", engine.lastSetbackDist)
+                        + " 格）→ 重新进近这一箱（从服务端确认后的当前位置重规划）");
                     releaseDropState();
                     if (chest != null) beginLeg();
                 }
@@ -1658,19 +1666,23 @@ public class ChestTest extends Module {
                 setbackReactCd = SETBACK_REACT_COOLDOWN;
                 double off = mc.player == null || waypoints == null || waypoints.isEmpty()
                     ? Double.MAX_VALUE : distToRemainingPath(mc.player.getPos());
-                if (off <= SETBACK_CONTINUE_MAX_OFF) {
+                if (off <= SETBACK_CONTINUE_MAX_OFF
+                        && engine.lastSetbackDist <= SETBACK_CONTINUE_MAX_DIST) {
                     segNoProgress = 0;
                     segBestDist = Double.MAX_VALUE;
                     noMoveTicks = 0;
                     System.out.println(logTag + " 被服务端拽回 "
                         + String.format("%.2f", engine.lastSetbackDist) + " 格，人离剩余路径仅 "
                         + String.format("%.2f", off) + " 格（≤" + SETBACK_CONTINUE_MAX_OFF
-                        + " 格）→ 续飞当前路径（不重规划、不重新进近）");
+                        + " 格），校正 " + String.format("%.2f", engine.lastSetbackDist)
+                        + " 格（≤" + SETBACK_CONTINUE_MAX_DIST
+                        + " 格）→ 续飞当前路径");
                 } else {
                     System.out.println(logTag + " 被服务端拽回 "
                         + String.format("%.2f", engine.lastSetbackDist) + " 格，人离剩余路径 "
                         + String.format("%.2f", off) + " 格（>" + SETBACK_CONTINUE_MAX_OFF
-                        + " 格，路已不作数）→ 重新规划");
+                        + " 格或校正 >" + SETBACK_CONTINUE_MAX_DIST
+                        + " 格，轨迹已不连续）→ 重新规划");
                     releaseDropState();
                     beginLeg();   // 位置变了 → 允许复用/现算一条从当前格出发的路
                 }
@@ -5586,12 +5598,14 @@ public class ChestTest extends Module {
                     || horizontalContactTowardVelocity(p, arrVel);
                 // “位置不动”只有在水平速度也收住时才可作为辅助判据。
                 // 0.853 格/tick 顶着 1×1 箱列侧壁同样会显示 3 拍不动，那不是悬停。
-                boolean stillAndFree = stillPos && hvNow <= 0.45 && !wallContact;
+                boolean stillAndFree = stillPos && hvNow <= 0.45
+                    && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V && !wallContact;
                 boolean settled = (hvNow <= OPEN_ARRIVE_MAX_H
                     && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V) || stillAndFree;
                 arriveGateTicks++;
                 boolean forceOpen = arriveGateTicks >= OPEN_ARRIVE_GATE_TICKS
-                    && !(wallContact && hvNow > OPEN_ARRIVE_MAX_H);
+                    && !(wallContact && hvNow > OPEN_ARRIVE_MAX_H)
+                    && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V;
                 if (settled || forceOpen) {
                     System.out.println(logTag + " 已抵达箱上悬停位（距末拐点 <" + OPEN_ARRIVE_TOL
                         + " 格，水平速度=" + String.format("%.3f", hvNow)
@@ -6036,7 +6050,8 @@ public class ChestTest extends Module {
         }
         boolean finalApproachLocked = finalWaypoint && chestHoverLockIdx == wpIdx;
         if (finalApproachLocked && !finalApproachHolding
-                && (from.distanceTo(wp) < OPEN_ARRIVE_TOL || dyToWp >= -0.15)) {
+                && from.distanceTo(wp) < OPEN_ARRIVE_TOL
+                && Math.abs(p.getVelocity().y) <= OPEN_ARRIVE_MAX_V) {
             finalApproachHolding = true;
             System.out.println(String.format(logTag
                 + " [末段姿态锁] wp=%d/%d 进入悬停段：高度差 %.2f 格"
@@ -6191,7 +6206,16 @@ public class ChestTest extends Module {
                 speed = Math.min(speed, fineApproach ? FINE_APPROACH_SPEED
                     : Math.max(0.45, Math.min(1.7, Math.abs(dyWp) * 0.6)));
                 speed = CornerApproach.approachSpeed(speed, from.distanceTo(wp), turn);
-                if (holdingAtChest) {
+                if (finalApproachLocked && !finalApproachHolding) {
+                    // 末段竖直伺服：位置误差 + 当前竖直动量共同决定推力方向，
+                    // 每拍最多 0.35，避免高速下降时直接 ±90 翻转。
+                    double desiredVy = MathHelper.clamp(
+                        dyWp * 0.55 - p.getVelocity().y * 0.35, -0.35, 0.35);
+                    pitch = desiredVy >= 0.0 ? -90.0f : 90.0f;
+                    speed = Math.max(0.05, Math.abs(desiredVy));
+                    engine.hoverFreeze = false;
+                    fineVertTicks = 0;
+                } else if (holdingAtChest) {
                     // ★2.6.47「停」：**不再追那 0.45 的地板**。俯仰角恒定朝上、速度只给"下一秒刚好
                     //   被重力抵消"的那 0.08（近箱时 applyApproachPolicy 已把律的 amountFloor 压到
                     //   0.05，所以 dirSpeed=0.08 真能按 0.08 注入）。走的仍是同一条注入通路 ——
