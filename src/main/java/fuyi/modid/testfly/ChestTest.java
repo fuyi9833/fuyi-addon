@@ -694,7 +694,7 @@ public class ChestTest extends Module {
      *  落到 ≈0°，律注入的横向分量不再是 0（中途段 pitch=±90 时数学上恒为 0），横向速度攒到 1.073，
      *  两条会话 0 箱、全被服务端拽走跳过。⇒ 拆出去的部分全部并回中途那一条，门槛还原 0.3 / 0.8。 */
     private static final double OPEN_ARRIVE_MAX_H = 0.3;
-    private static final double OPEN_ARRIVE_MAX_V = 0.35;
+    private static final double OPEN_ARRIVE_MAX_V = 0.8;
     /**
      * ★2.6.47「到点就停」用的注入速度（格/下）：**刚好是每下那点重力**（实测 0.08）。
      *
@@ -796,6 +796,8 @@ public class ChestTest extends Module {
     private int chestHoverLockIdx = -1;
     /** 末段固定进近姿态：水平已对正后，不再逐 tick 重选 yaw/垂直模式。 */
     private static final double FINAL_APPROACH_LOCK_HORIZ = 0.35;
+    /** 锁定后服务端仍可把玩家推离列心；超过此偏移立即解锁并恢复水平对位。 */
+    private static final double FINAL_APPROACH_UNLOCK_HORIZ = 0.6;
     private static final double FINAL_APPROACH_LOCK_VERT = 4.0;
     private float finalApproachYaw = 0.0f;
     private boolean finalApproachHolding = false;
@@ -5725,8 +5727,7 @@ public class ChestTest extends Module {
                     && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V) || stillAndFree;
                 arriveGateTicks++;
                 boolean forceOpen = arriveGateTicks >= OPEN_ARRIVE_GATE_TICKS
-                    && !(wallContact && hvNow > OPEN_ARRIVE_MAX_H)
-                    && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V;
+                    && !(wallContact && hvNow > OPEN_ARRIVE_MAX_H);
                 if (settled || forceOpen) {
                     System.out.println(logTag + " 已抵达箱上悬停位（距末拐点 <" + OPEN_ARRIVE_TOL
                         + " 格，水平速度=" + String.format("%.3f", hvNow)
@@ -6244,6 +6245,15 @@ public class ChestTest extends Module {
         // ★2.6.145：横偏一律按"玩家中心 → 拐点格中心"算（wp 本身就是格中心坐标，
         //   原来减 0.5 量的是格子角，等于把 0.2 的窗放宽成 0.7，跟窗口判据对不上）。
         double horizNow = Math.hypot(p.getX() - wp.x, p.getZ() - wp.z);
+        if (finalApproachLocked && horizNow > FINAL_APPROACH_UNLOCK_HORIZ) {
+            chestHoverLockIdx = -1;
+            finalApproachHolding = false;
+            finalApproachLocked = false;
+            System.out.println(String.format(logTag
+                + " [末段姿态锁-解除] 服务端校正后水平偏移 %.2f 格（> %.2f）"
+                + " → 取消纯竖直锁定，先重新水平对位再下降",
+                horizNow, FINAL_APPROACH_UNLOCK_HORIZ));
+        }
         boolean holdingAtChest = finalWaypoint && !(exitFlight && exitDescending)
             && !entryLanding
             && (from.distanceTo(wp) < OPEN_ARRIVE_TOL || (finalApproachLocked && finalApproachHolding));
