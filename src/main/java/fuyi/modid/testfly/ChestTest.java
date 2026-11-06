@@ -786,6 +786,11 @@ public class ChestTest extends Module {
     private boolean blockedCornerLogged = false;
     /** 到末拐点后锁住“向上刹停/悬停”，避免跨越 1.0 圈时 +90/-90 逐拍翻转。 */
     private int chestHoverLockIdx = -1;
+    /** 末段固定进近姿态：水平已对正后，不再逐 tick 重选 yaw/垂直模式。 */
+    private static final double FINAL_APPROACH_LOCK_HORIZ = 0.35;
+    private static final double FINAL_APPROACH_LOCK_VERT = 4.0;
+    private float finalApproachYaw = 0.0f;
+    private boolean finalApproachHolding = false;
     /** 进入 OPEN 时冻结的实际脚底高度；悬停增稳以这个高度为唯一目标。 */
     private double chestHoverAnchorY = Double.NaN;
     private long lastCornerAdvanceAge = Long.MIN_VALUE;
@@ -2748,6 +2753,8 @@ public class ChestTest extends Module {
         blockedCornerIdx = -1;
         blockedCornerLogged = false;
         chestHoverLockIdx = -1;
+        finalApproachHolding = false;
+        finalApproachYaw = 0.0f;
         chestHoverAnchorY = Double.NaN;
         lastCornerAdvanceAge = Long.MIN_VALUE;
         lastTurnAge = -1000;
@@ -3009,6 +3016,8 @@ public class ChestTest extends Module {
         arriveLastPos = null;  // ★2.6.147：位置判定/落地走正也随拆路复位
         arriveStillTicks = 0;
         chestHoverLockIdx = -1;
+        finalApproachHolding = false;
+        finalApproachYaw = 0.0f;
         chestHoverAnchorY = Double.NaN;
         chestGroundAlignIdx = -1;
         chestGroundAlignTicks = 0;
@@ -5547,14 +5556,6 @@ public class ChestTest extends Module {
                 //   那个分支，**漏了这个**。
                 if (!entryLanding && !exitDescending && !exitAirHandover
                     && from.distanceTo(waypoints.get(wpIdx)) < OPEN_ARRIVE_TOL) {
-                // 进入末段悬停圈后锁到开箱或拆路为止。服务端校正可能让人短暂越过
-                // 1.0 圈；若下一拍立刻退回 fineVertical，pitch 会从 -90 翻回 +90。
-                if (chestHoverLockIdx != wpIdx) {
-                    chestHoverLockIdx = wpIdx;
-                    System.out.println(String.format(logTag
-                        + " [箱上停稳] 锁定末段向上悬停 wp=%d/%d；只有开箱完成或拆路才解除",
-                        wpIdx + 1, waypoints.size()));
-                }
                 // ★2.6.43 修问题6「到位判定收紧」（2.6.42 实跑：19:27:24 交棒瞬间水平速度 0.000、
                 //   vy=-1.61 —— 位置到了人还在**往下砸**，一开箱就带着下坠动量，服务端接着校正，
                 //   后面就是"已开→被拽→重新进近"的反复，用户说的"停不住"）。位置到了还得停得住：
@@ -6020,6 +6021,28 @@ public class ChestTest extends Module {
         //   而且末段 hz ≤ NEAR_TARGET_DIST=6 → applyApproachPolicy 已把律的 amountFloor 压到 0.05，
         //   所以 dirSpeed=0.35 真能按 0.35 注入（中途 hz>6 时 floor 仍是 0.6，行为完全不变）。
         boolean finalWaypoint = wpIdx == waypoints.size() - 1;
+        if (finalWaypoint && !entryLanding && !(exitFlight && exitDescending)
+                && (from.distanceTo(wp) < OPEN_ARRIVE_TOL
+                    || (dyToWp < -0.2 && horiz <= FINAL_APPROACH_LOCK_HORIZ
+                        && Math.abs(dyToWp) <= FINAL_APPROACH_LOCK_VERT))
+                && chestHoverLockIdx != wpIdx) {
+            chestHoverLockIdx = wpIdx;
+            finalApproachHolding = false;
+            finalApproachYaw = yaw;
+            System.out.println(String.format(logTag
+                + " [末段姿态锁] 已对正箱列：wp=%d/%d yaw=%.1f，高度差 %.2f 格"
+                + " → 锁下降姿态，禁止逐拍重选 MODE/yaw",
+                wpIdx + 1, waypoints.size(), finalApproachYaw, dyToWp));
+        }
+        boolean finalApproachLocked = finalWaypoint && chestHoverLockIdx == wpIdx;
+        if (finalApproachLocked && !finalApproachHolding
+                && (from.distanceTo(wp) < OPEN_ARRIVE_TOL || dyToWp >= -0.15)) {
+            finalApproachHolding = true;
+            System.out.println(String.format(logTag
+                + " [末段姿态锁] wp=%d/%d 进入悬停段：高度差 %.2f 格"
+                + " → 一次性锁定 pitch=-90，保持 yaw=%.1f",
+                wpIdx + 1, waypoints.size(), dyToWp, finalApproachYaw));
+        }
         // ★2.6.143（用户 2026-10-24 原话："我要的是竖直方向的对齐！就是要进一格空间做的准备！
         //   我是说任何上下的部分都要对齐！"）：**只要这一段要上下走，对齐窗口一律用 0.2**，
         //   不再分"末拐点 0.2 / 中段 0.75"。
@@ -6087,7 +6110,7 @@ public class ChestTest extends Module {
         double horizNow = Math.hypot(p.getX() - wp.x, p.getZ() - wp.z);
         boolean holdingAtChest = finalWaypoint && !(exitFlight && exitDescending)
             && !entryLanding
-            && (from.distanceTo(wp) < OPEN_ARRIVE_TOL || chestHoverLockIdx == wpIdx);
+            && (from.distanceTo(wp) < OPEN_ARRIVE_TOL || (finalApproachLocked && finalApproachHolding));
         // ★2.6.144（实跑 21:45:39–47 铁证：中段竖直上升/下降每拍翻面、人卡在原地上下抖）：
         //   这套"顶住 2 拍 + 挪一步"只能在**末拐点**用，中段一律不许用。原因是引擎注入下限：
         //   律的 amountFloor 由 applyApproachPolicy 按"到末点水平距离 hz"决定，hz ≤ NEAR_TARGET_DIST(6)
@@ -6103,8 +6126,10 @@ public class ChestTest extends Module {
         //   （finalWaypoint 时 alignWindow 就是它）才允许 PURE_VERTICAL；0.34 必须先走上面的
         //   LEVEL_ALIGN 把横偏补进来。否则 0.2 的对齐窗口在 fineVertical 这一支被整段绕过。
         boolean fineVertical = finalWaypoint && !(exitFlight && exitDescending) && !entryLanding
-            && !holdingAtChest && horizNow <= alignWindow
-            && Math.abs(dyToWp) <= (dyToWp < 0 ? FINE_VERT_DOWN_ZONE : VERT_OFFSET_FORCE);
+            && !holdingAtChest
+            && ((finalApproachLocked && !finalApproachHolding)
+                || (horizNow <= alignWindow
+                    && Math.abs(dyToWp) <= (dyToWp < 0 ? FINE_VERT_DOWN_ZONE : VERT_OFFSET_FORCE)));
         // ★2.6.54（用户裁定"出城问题A"）：**出城飞行段的最后下降，必须人在井列正上方才许下降**。
         //   2.6.51 实跑 17:30:08–17:30:13 逐帧（用户原话："它在竖井列旁边的那一格一直往下，但是有方块卡住，
         //   不能往下，本来往下是对着竖井列的，但是由于偏离到不了，所有一直卡住"）：
@@ -6317,6 +6342,7 @@ public class ChestTest extends Module {
         } else {
             lastInjectedSpeed = 0.0;
         }
+        if (finalApproachLocked) yaw = finalApproachYaw;
         aimFly(yaw, pitch);
         engine.law.debugCaller = phase.name() + "/wp" + (wpIdx + 1);
         engine.law.debugWaypointDistance = Math.hypot(wp.x - from.x, wp.z - from.z);
@@ -6336,7 +6362,7 @@ public class ChestTest extends Module {
         //   而 LEVEL_ALIGN / 平飞有水平分量，一扭真实朝向就变成"注入方向(yaw) ≠ 服务端按真实视角
         //   重算的方向" → 服务端把人往墙那边拽（实跑 2026-11-04 15:5x：`发烟花方向 yaw=90` 与
         //   注入 `dirYaw=-90` 相反，紧接着就是一串同轴位置校正）。
-        if (aim == CornerApproach.Aim.PURE_VERTICAL) {
+        if (aim == CornerApproach.Aim.PURE_VERTICAL && !finalApproachLocked) {
             faceAwayFromWall(p);
         }
         return aim;
