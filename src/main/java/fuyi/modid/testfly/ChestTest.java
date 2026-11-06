@@ -614,6 +614,11 @@ public class ChestTest extends Module {
     private boolean walkPathResent = false;
     /** ★2.3.21：飞行段"想飞但实际水平速度≈0"的连续 tick 数（撞墙/被服务端拉回的早期识别）。 */
     private int noMoveTicks = 0;
+    /** 因服务端校正而重规划时，必须原样使用校正后的身体格，禁止再“自愈”回旧井内起点。 */
+    private boolean plannerStartMustBeExact = false;
+    /** 起飞后竖直离井：脚底起点与引导 tick。 */
+    private double takeoffGuideStartY = Double.NaN;
+    private int takeoffGuideTicks = 0;
     private double dropStartY = 0;
     private float dropHealth = 0;
     /**
@@ -772,9 +777,10 @@ public class ChestTest extends Module {
     private static final int OPEN_ARRIVE_GATE_TICKS = 40;
     /** ★2.6.43 修问题6「被拽回处理」：被服务端校正后，人离**剩余路径折线** ≤此值（格）就续飞
      *  当前路径，不整段 releaseDropState()+beginLeg() 重规划重进近（走廊侧向 ±2 → 容差给 4 格）。 */
-    private static final double SETBACK_CONTINUE_MAX_OFF = 0.75;
-    /** 校正幅度本身也必须小；位置重新贴近折线不代表被打断的轨迹连续。 */
-    private static final double SETBACK_CONTINUE_MAX_DIST = 1.0;
+    private static final double SETBACK_CONTINUE_MAX_OFF = 2.0;
+    /** 起飞确认滑翔后，先在原列竖直离开井口，再允许第一段水平转向。 */
+    private static final double TAKEOFF_MIN_ASCENT = 1.0;
+    private static final int TAKEOFF_GUIDE_MAX_TICKS = 8;
     /** ★2.3.39：竖直进来的拐点，"高度上也到了"的容差（格）——超过它就继续飞这一段，不再算到点。 */
     private static final double VERT_ARRIVE_TOL = 0.25;
     /** ★2.3.39：同一个拐点"横向已到、高度差补不下来"的兜底 tick（被方块顶住时放行，绝不卡死）。 */
@@ -1179,6 +1185,9 @@ public class ChestTest extends Module {
         deferredTargets.clear();
         retryPass = false;
         climbTicks = 0;
+        takeoffGuideStartY = Double.NaN;
+        takeoffGuideTicks = 0;
+        plannerStartMustBeExact = false;
         plannerCorridor = null;
         plannerWaiver = FlightCorridor.NONE;
         hoverGoal = null;
@@ -1440,22 +1449,22 @@ public class ChestTest extends Module {
                 //   （注入无效 6 tick / 贴墙磨 60 / 掉高 / 卡住 / 600 tick 超时）。
                 double off = phase == Phase.FLY && waypoints != null && !waypoints.isEmpty()
                     ? distToRemainingPath(mc.player.getPos()) : Double.MAX_VALUE;
-                if (off <= SETBACK_CONTINUE_MAX_OFF
-                        && engine.lastSetbackDist <= SETBACK_CONTINUE_MAX_DIST) {
+                if (off <= SETBACK_CONTINUE_MAX_OFF) {
                     segNoProgress = 0;
                     segBestDist = Double.MAX_VALUE;
                     noMoveTicks = 0;
                     System.out.println(logTag + " 静止同步结束 → 人离剩余路径 "
                         + String.format("%.2f", off) + " 格（≤" + SETBACK_CONTINUE_MAX_OFF
                         + " 格），校正 " + String.format("%.2f", engine.lastSetbackDist)
-                        + " 格（≤" + SETBACK_CONTINUE_MAX_DIST
-                        + " 格）→ 续飞当前路径");
+                        + " 格 → 已接受服务端位置，续飞当前路径");
                 } else {
                     System.out.println(logTag + " 静止同步结束 → 校正超出连续性阈值（路径偏移 "
                         + String.format("%.2f", off) + " 格，最近校正 "
                         + String.format("%.2f", engine.lastSetbackDist)
                         + " 格）→ 重新进近这一箱（从服务端确认后的当前位置重规划）");
+                    clearPrePlan();
                     releaseDropState();
+                    plannerStartMustBeExact = true;
                     if (chest != null) beginLeg();
                 }
             }
@@ -1666,30 +1675,30 @@ public class ChestTest extends Module {
                 setbackReactCd = SETBACK_REACT_COOLDOWN;
                 double off = mc.player == null || waypoints == null || waypoints.isEmpty()
                     ? Double.MAX_VALUE : distToRemainingPath(mc.player.getPos());
-                if (off <= SETBACK_CONTINUE_MAX_OFF
-                        && engine.lastSetbackDist <= SETBACK_CONTINUE_MAX_DIST) {
+                if (off <= SETBACK_CONTINUE_MAX_OFF) {
                     segNoProgress = 0;
                     segBestDist = Double.MAX_VALUE;
                     noMoveTicks = 0;
                     System.out.println(logTag + " 被服务端拽回 "
                         + String.format("%.2f", engine.lastSetbackDist) + " 格，人离剩余路径仅 "
                         + String.format("%.2f", off) + " 格（≤" + SETBACK_CONTINUE_MAX_OFF
-                        + " 格），校正 " + String.format("%.2f", engine.lastSetbackDist)
-                        + " 格（≤" + SETBACK_CONTINUE_MAX_DIST
-                        + " 格）→ 续飞当前路径");
+                        + " 格）→ 服务端位置已成为新基准，续飞当前路径");
                 } else {
                     System.out.println(logTag + " 被服务端拽回 "
                         + String.format("%.2f", engine.lastSetbackDist) + " 格，人离剩余路径 "
                         + String.format("%.2f", off) + " 格（>" + SETBACK_CONTINUE_MAX_OFF
-                        + " 格或校正 >" + SETBACK_CONTINUE_MAX_DIST
-                        + " 格，轨迹已不连续）→ 重新规划");
+                        + " 格，已离开有效路径）→ 从权威位置重新规划");
+                    clearPrePlan();
                     releaseDropState();
+                    plannerStartMustBeExact = true;
                     beginLeg();   // 位置变了 → 允许复用/现算一条从当前格出发的路
                 }
             }
             case ALIGN, HOLD -> {
                 setbackReactCd = SETBACK_REACT_COOLDOWN;
+                clearPrePlan();
                 releaseDropState();
+                plannerStartMustBeExact = true;
                 beginLeg();   // 位置变了 → 允许复用/现算一条从当前格出发的路
             }
             default -> { }
@@ -2756,6 +2765,9 @@ public class ChestTest extends Module {
         deferredTargets.clear();
         retryPass = false;
         climbTicks = 0;
+        plannerStartMustBeExact = false;
+        takeoffGuideStartY = Double.NaN;
+        takeoffGuideTicks = 0;
         plannerCorridor = null;
         plannerWaiver = FlightCorridor.NONE;
         hoverGoal = null;
@@ -3580,6 +3592,12 @@ public class ChestTest extends Module {
     private GridPathPlanner.Cell resolveStart() {
         WorldSpace space = new WorldSpace(mc, LINE_BODY);
         GridPathPlanner.Cell base = startCell();
+        if (plannerStartMustBeExact) {
+            plannerStartMustBeExact = false;
+            System.out.println(logTag + " 服务端校正重规划：强制使用权威身体格 " + fmtCell(base)
+                + "（本次跳过起点自愈，禁止回到旧井内坐标）");
+            return base;
+        }
         GridPathPlanner.Cell firstClear = null;
         GridPathPlanner.Cell valid = null;
         for (GridPathPlanner.Cell c : startCandidates(base)) {
@@ -4970,11 +4988,11 @@ public class ChestTest extends Module {
         waitTicks++;
         takeoff.tick(mc.player);   // 每 tick 驱动：地面按跳键离地 → 空中等服务端确认 → vy>0 发 START
         if (mc.player.isGliding()) {
-            releaseKeys();
-            resetStuck();
-            waitTicks = 0;
             // ★2.3.1 空中进入：没有路径也不需要路径 —— 直接转 ALIGN（它会把人降到"差 3 格"再关鞘掉落）
             if (airEntryPending) {
+                releaseKeys();
+                resetStuck();
+                waitTicks = 0;
                 airEntryPending = false;
                 // ★2.6.38：ALIGN 对位下降已退役 —— 空中进入同样走规划路径（末拐点 = 箱子上方一格，
                 //   到点律悬停开箱）。没有路径就先 PLAN 现算一条（hoverCell 终点校验照常）。
@@ -4985,10 +5003,40 @@ public class ChestTest extends Module {
             // ★2.0.250 保险：没有路径就别进 FLY —— 否则 doFly 第一句就 `飞行路径为空 → 重规划`，
             //   然后又在"重规划→起飞→空路径"之间打转（2.0.249 实测）。
             if (waypoints == null || waypoints.isEmpty()) {
+                releaseKeys();
+                resetStuck();
+                waitTicks = 0;
                 phase = Phase.PLAN;
                 System.out.println(logTag + " 已滑翔但还没有路径 → 转 PLAN 先规划");
                 return;
             }
+
+            // 服务端刚确认滑翔时，人往往还在 1×1 竖井/箱列顶部。先沿原列竖直离开井口，
+            // 不在同一 tick 立刻横转；否则服务端按站立/滑翔碰撞预测会把首段横向位移校正回去。
+            if (Double.isNaN(takeoffGuideStartY)) takeoffGuideStartY = mc.player.getY();
+            boolean hasAscentRoom = bodyClear(
+                mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ(),
+                mc.player.getBlockX(), mc.player.getBlockY() + 1, mc.player.getBlockZ());
+            if (takeoffGuideTicks < TAKEOFF_GUIDE_MAX_TICKS
+                    && hasAscentRoom
+                    && mc.player.getY() < takeoffGuideStartY + TAKEOFF_MIN_ASCENT) {
+                if (takeoffGuideTicks++ == 0) {
+                    System.out.println(String.format(logTag
+                        + " [起飞离井] 已确认滑翔，先在原列竖直上升 %.1f 格再进入水平航段（y=%.2f）",
+                        TAKEOFF_MIN_ASCENT, mc.player.getY()));
+                }
+                releaseKeys();
+                zeroHorizontalVelocity();
+                aimFly(mc.player.getYaw(), -90.0f);
+                engine.hoverFreeze = false;
+                engine.dirFly = true;
+                engine.dirSpeed = 0.35;
+                return;
+            }
+
+            releaseKeys();
+            resetStuck();
+            waitTicks = 0;
             skipPassedWaypoints();
             // 起飞期间人会先上升再释放跳跃键；第二次裁剪后只做只读连接验证。
             // 验证失败就重新规划，绝不再向现成路径里插入横平竖直中间航点：
