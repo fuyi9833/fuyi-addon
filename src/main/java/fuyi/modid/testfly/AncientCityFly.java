@@ -10,6 +10,7 @@ import fuyi.modid.ancient.AncientCityChestFinder;
 import fuyi.modid.ancient.AncientCityProgressStore;
 import fuyi.modid.ancient.AncientCitySearch;
 import fuyi.modid.ancient.CubiomesLocator;
+import fuyi.modid.ancient.interaction.PacketMine;
 import fuyi.modid.dynamic.DV;
 import fuyi.modid.supply.ContainerAccess;
 import fuyi.modid.supply.SlotUtil;
@@ -17,6 +18,7 @@ import meteordevelopment.meteorclient.events.meteor.KeyEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.BoolSetting;
+import meteordevelopment.meteorclient.settings.DoubleSetting;
 import meteordevelopment.meteorclient.settings.EnumSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.ItemListSetting;
@@ -114,8 +116,8 @@ public class AncientCityFly extends Module {
     public enum DigDownMode {
         /** 现状：交给男中音（Baritone）挖竖井到入口箱正上方。 */
         BARITONE("男中音竖井"),
-        /** ★2.3.91：照抄自动宝库的"手动纯垂直下挖"——只破脚下方块、视角恒定朝下、零水平移动。 */
-        VERTICAL("垂直下挖(照抄自动宝库)");
+        /** 纯垂直下挖：默认由移植的 PacketMine 发包破块，关闭发包后可回退 BlockBreaker。 */
+        VERTICAL("垂直下挖(发包挖掘)");
 
         private final String label;
 
@@ -398,15 +400,56 @@ public class AncientCityFly extends Module {
      * ★2.3.91（用户 2026-09-28 原话："将自动宝库的垂直下挖和顺着竖井返回地面增加进来作为可选择的模式，
      * 只不过更改下挖锁定的方块。"）：**入城下挖方式**。
      *
-     * <p>默认 = 现状（男中音竖井，`doEnterDig`）；选「垂直下挖(照抄自动宝库)」= 照抄
-     * `AutoVaultRunner.doDescendVertical`：`updateBlockBreakingProgress` 只破脚下方块、视角恒定朝下、
-     * 水平速度钉 0、零水平移动；**下挖锁定的方块改成入口箱**（自动宝库锁的是第一个红陶瓦标记，古城没有）。
+     * <p>默认 = 现状（男中音竖井，`doEnterDig`）；选「垂直下挖(发包挖掘)」= 只破脚下方块、
+     * 视角朝下、零水平移动，并默认使用迁移自 SlimefunHelper 的 PacketMine 发包驱动；
+     * **下挖锁定的方块改成入口箱**（自动宝库锁的是第一个红陶瓦标记，古城没有）。
      */
     private final Setting<DigDownMode> digDownMode = sgGeneral.add(new EnumSetting.Builder<DigDownMode>()
         .name("入城下挖方式")
-        .description("男中音竖井 = 现状（Baritone 挖竖井到入口箱正上方）；垂直下挖(照抄自动宝库) = 只破脚下方块、"
-            + "视角恒定朝下、零水平移动（下挖锁定的方块 = 入口箱那一列；自动宝库锁的是红陶瓦）。")
+        .description("男中音竖井 = Baritone 挖竖井到入口箱正上方；垂直下挖(发包挖掘) = 只破脚下方块、"
+            + "视角朝下、零水平移动，默认使用 PacketMine 发包破块（下挖锁定的方块 = 入口箱那一列）。")
         .defaultValue(DigDownMode.BARITONE)
+        .build()
+    );
+
+    /**
+     * SlimefunHelper PacketMine 的原参数口径：默认每 tick 1 个 STOP、挖掘阈值 0.7。
+     * 开关只影响「垂直下挖」；男中音模式仍由 Baritone 自己破块。
+     */
+    private final SettingGroup sgPacketMine = settings.createGroup("下挖·发包挖掘");
+    private final Setting<Boolean> packetMineEnabled = sgPacketMine.add(new BoolSetting.Builder()
+        .name("启用")
+        .description("垂直下挖时使用 PacketMine 发包破块；关闭后回退到原来的 BlockBreaker 合规逐 tick 挖掘。")
+        .defaultValue(true)
+        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL)
+        .build()
+    );
+    private final Setting<Integer> packetMineMultiple = sgPacketMine.add(new IntSetting.Builder()
+        .name("每tick分包数量")
+        .description("每 tick 对脚下方块发送多少个 STOP_DESTROY_BLOCK。默认 1（PacketMine 原默认值）。")
+        .defaultValue(1).min(1).max(32).sliderRange(1, 10)
+        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .build()
+    );
+    private final Setting<Double> packetMineThreshold = sgPacketMine.add(new DoubleSetting.Builder()
+        .name("挖掘阈值")
+        .description("预测进度超过该值后才批量发送 STOP_DESTROY_BLOCK。默认 0.7；0 = 立即发送。")
+        .defaultValue(0.7D).range(0.0D, 1.0D).sliderRange(0.0D, 0.98D)
+        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .build()
+    );
+    private final Setting<Boolean> packetMineRealBreak = sgPacketMine.add(new BoolSetting.Builder()
+        .name("模拟真实破坏")
+        .description("预测进度超过 0.98 时调用原版 breakBlock，让本地方块状态立即结算。默认关闭，与 PacketMine 原默认一致。")
+        .defaultValue(false)
+        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .build()
+    );
+    private final Setting<Boolean> packetMineSwing = sgPacketMine.add(new BoolSetting.Builder()
+        .name("摆手")
+        .description("每个 STOP_DESTROY_BLOCK 前发送 HandSwingC2SPacket。默认关闭，与 PacketMine 原默认一致。")
+        .defaultValue(false)
+        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
         .build()
     );
 
@@ -806,6 +849,7 @@ public class AncientCityFly extends Module {
         //   ① **取消 Baritone**：挖竖井/上挖只在"到达或超时"才 cancel，中途关模块会让它的 Goal
         //      一直挂着、继续接管移动（你按 WASD 也没用）。这里必须显式取消。
         //   ② 硬清 noGravity：见 ElytraControlLaw.restore() 的说明（关掉后浮空就是它漏的）。
+        resetVerticalDigDrivers(true);
         BaritoneBridge.cancel(BaritoneBridge.getPrimary());
         releaseBaritoneState();
         resetTakeoffRunwayState();
@@ -1707,6 +1751,7 @@ public class AncientCityFly extends Module {
         resetTakeoffRunwayState();
         resetPillarUpAll();                   // ★② 换城 = 新一轮起飞（垫高状态与"已放弃"一起复位）
         releaseBaritoneState();
+        resetVerticalDigDrivers(true);         // 换城：清掉上一城可能残留的 PacketMine START
         vertDigStarted = false;               // ★2.3.91・新模式①：换城 = 垂直下挖重新从"水平就位"开始
         vertDigColumn = null;                 // ★2.3.93：换城 = 竖井列重新走"开挖前整列预检"
         vertDigRoofY = Integer.MIN_VALUE;     // ★2.3.108：换城 = 走位基准（顶端层）重新取
@@ -1886,6 +1931,8 @@ public class AncientCityFly extends Module {
     private boolean descentSupplyRangeGaveUp = false;
     /** ★2.3.110：逐块挖掘驱动（工程现成组件 `fuyi.modid.interaction.BlockBreaker`，自动宝库破每格也用它）。 */
     private final fuyi.modid.interaction.BlockBreaker vertDigBreaker = new fuyi.modid.interaction.BlockBreaker();
+    /** SlimefunHelper PacketMine 的古城垂直下挖移植；作为 BlockBreaker 的同接口可切换驱动。 */
+    private final PacketMine vertDigPacketMine = new PacketMine();
     /** ★2.3.108：选列那一刻的脚底 Y（落点层）——走位目标 = 它下面 2 格（照抄自动宝库 descendRoofY）。 */
     private int vertDigRoofY = Integer.MIN_VALUE;
     /** ★2.3.108：已经下发的走位目标（同目标只发一次寻路，40 tick 才允许重发；照抄 auto宝库 ensurePathTo）。 */
@@ -4377,9 +4424,26 @@ public class AncientCityFly extends Module {
      *   <li>超时 → 同样走上面那条守卫语义（照抄 {@code DIG_TIMEOUT*2}，:2799；不再用我自己定的 800）。</li>
      * </ol>
      */
+    private int verticalDigElapsedTicks() {
+        return packetMineEnabled.get() ? vertDigPacketMine.ticks() : vertDigBreaker.ticks();
+    }
+
+    private void resetVerticalDigDrivers(boolean abortPacketMine) {
+        if (abortPacketMine) {
+            vertDigPacketMine.cancel(mc);
+        } else {
+            vertDigPacketMine.reset();
+        }
+        vertDigBreaker.reset();
+    }
+
     private void doEnterDigVertical() {
         ClientPlayerEntity p = mc.player;
         if (p == null) return;
+        if (!vertDigStarted) {
+            // 离开当前竖井/补给/重新就位时，顺手清掉可能残留的 START 破块状态。
+            resetVerticalDigDrivers(true);
+        }
         // ★2.6.131（用户 2026-10-24：优先级 = 自动吃 > 杀戮光环 > 挖掘）：垂直下挖同样让位。
         if (yieldForEating()) { releaseMoveKeys(); return; }
         if (yieldForKillAura("垂直下挖")) { return; }
@@ -4412,6 +4476,7 @@ public class AncientCityFly extends Module {
         //   直接砸地/卡在石笋上。现在下落途中继续每 tick 调 descentMlgTick，等真正落地再交接。
         if (verticalLineClearTo(first) && (p.isOnGround() || p.isTouchingWater())
                 && !flight.mlgWaterPlaced()) {
+            resetVerticalDigDrivers(true);
             BaritoneBridge.cancel(BaritoneBridge.getPrimary());
             lastDigGoal = null;
             waitTicks = 0;
@@ -4448,6 +4513,7 @@ public class AncientCityFly extends Module {
                 System.out.println("[古城飞行] 井底归中完成（剩余偏移 " + String.format("%.2f", offExit) + " 格）→ 交接");
                 vertDigExitCenterTicks = 0;
             }
+            resetVerticalDigDrivers(true);
             BaritoneBridge.cancel(BaritoneBridge.getPrimary());
             lastDigGoal = null;
             releaseMoveKeys();
@@ -4747,9 +4813,10 @@ public class AncientCityFly extends Module {
                 + shaftCol.getZ() + ") 上（y=" + p.getBlockY() + "，选定列地表顶 y=" + vertDigRoofY
                 + "），该列从这一层到天顶**全空 ✓**（就是这条井）→ 开始纯垂直下挖；锁定层 = 入口箱 "
                 + fmt(first) + " 的箱顶 y=" + targetY
-                + "；只破脚下方块、视角恒定朝下、**不钉速度**（下落交给游戏）；"
+                + "；只破脚下方块、视角恒定朝下、**不钉速度**（下落交给游戏），"
+                + "破块驱动=" + (packetMineEnabled.get() ? "PacketMine" : "BlockBreaker") + "；"
                 + "竖井列**一旦出现流体，立即放弃本城，沿当前竖井竖直起飞去下一座**（★2.6.194）；"
-                + "只有挖了 60 格没掉/真撞到不可破物，才交给「开箱测试」");
+                + "只有按硬度/手持工具算出的超时仍没掉/真撞到不可破物，才交给「开箱测试」");
         }
         // ★2.3.105（用户 2026-09-30："下挖回拉更加严重"）：**只有确实放过落地水时**才在方法最前面处理
         //   （收水必须每 tick 都试，否则人泡在自己放的水里等不到收水 —— 2.3.103 的 bug）。
@@ -4778,6 +4845,7 @@ public class AncientCityFly extends Module {
         //   只看"再往下"会永远判成"脚下是空气、无可挖方块"，人就卡死在上面掉不下去。
         BlockPos belowNow = vertDigTargetBelow(p);
         if (mc.world.getBlockState(belowNow).isAir()) {
+            resetVerticalDigDrivers(false);
             if (p.getBlockX() != shaftCol.getX() || p.getBlockZ() != shaftCol.getZ()) {
                 System.out.println("[古城飞行] 垂直下挖：脚下 " + fmt(belowNow) + " 是空气，"
                     + "且当前列 " + p.getBlockX() + "," + p.getBlockZ()
@@ -4877,9 +4945,8 @@ public class AncientCityFly extends Module {
                 + "（流体 " + st.getFluidState().getFluid() + "）");
             return;
         }
-        // ★2.3.110（用户 2026-09-30："男中音怎么挖掘一个方块你就怎么挖啊？！！！！！！！！
-        //   该死的之前写好的为什么要改掉？！！！"）：**破块整段换成工程现成的 `BlockBreaker`**
-        //   —— 它就是"逐块挖掘驱动"（`fuyi.modid.interaction.BlockBreaker`，文件头原文：
+        // 默认走 SlimefunHelper PacketMine 的 START + 逐 tick STOP 发包驱动；关闭后回退到工程
+        // 现成的 `BlockBreaker`（`fuyi.modid.interaction.BlockBreaker`，文件头原文：
         //   "状态化、合规的方块挖掘驱动（修复「挖到一半重新开始挖」「用镐挖泥土挖不掉」）"），
         //   并且明确列出它规避的 Grim 判定：`PositionBreakA`（impossible eye position）、
         //   `AirLiquidBreak`、`FastBreak`、`Timer` —— 这正是"回拉"的来源。
@@ -4891,13 +4958,13 @@ public class AncientCityFly extends Module {
         //   就是这么来的（背包里没有斧头，木结构必然走这条死路）。
         int digLimit = fuyi.modid.interaction.BlockBreaker.timeoutTicks(mc, p, below);
         if (digLimit < 0) {                            // 硬度 < 0 = 原版不可破坏（加固深板岩等）
-            vertDigBreaker.reset();
+            resetVerticalDigDrivers(true);
             handOverToExecutorBecauseLocked("竖井下挖：脚下方块(" + st.getBlock()
                 + ") 硬度<0（原版不可破）→ 不磨了");
             return;
         }
-        if (vertDigBreaker.ticks() > digLimit) {       // 超时兜底（按实际手持物算出来的拍数）
-            vertDigBreaker.reset();
+        if (verticalDigElapsedTicks() > digLimit) {    // 超时兜底（按实际手持物算出来的拍数）
+            resetVerticalDigDrivers(true);
             handOverToExecutorBecauseLocked("竖井下挖：脚下方块(" + st.getBlock() + ") 挖了 "
                 + digLimit + " tick 仍未掉（手持=" + p.getMainHandStack().getItem() + "）");
             return;
@@ -4907,21 +4974,38 @@ public class AncientCityFly extends Module {
         //   原来只在 `ticks()==0` 调一次，方块从石头换成泥土时就不再换铲子了）。
         // ★2.6.238（② 镐子卡住 / 一直在挖但服务器不接受）：**工具没到手也照挖，绝不整拍 return。**
         //   原来这里 `if (!holdBestToolFor(p, st)) return;` —— 一旦它返回 false，这一拍就**不调**
-        //   `vertDigBreaker.mine()`。而 mine() 是破块驱动，必须每拍推进；跳过它等于把这一格的进度反复打回，
+        //   当前破块驱动的 mine()。而 mine() 必须每拍推进；跳过它等于把这一格的进度反复打回，
         //   方块永远不掉，表现就是"镐子在挖、服务器不认"。
         //   实跑铁证（2026-11-02 22:40:52–22:41:32 卡在 y=85 四十秒）：下挖心跳是 `waitTicks % 100` 打的，
         //   正常每 5 秒一行，那一段却**少了一拍**（22:41:07 → 22:41:17），说明确实发生过整拍 return。
         //   现在只调它去尝试换手，返回值不再拦挖掘：拿错工具只会慢（超时按实际手持物算，
         //   见 BlockBreaker.timeoutTicks），不会把进度打断。
         holdBestToolFor(p, st);
-        if (vertDigBreaker.mine(mc, p, below)) {      // true = 这一格已经没了 → 下一格重新开始
+        boolean dug;
+        if (packetMineEnabled.get()) {
             vertDigBreaker.reset();
+            dug = vertDigPacketMine.mine(
+                mc,
+                p,
+                below,
+                packetMineMultiple.get(),
+                packetMineThreshold.get(),
+                packetMineRealBreak.get(),
+                packetMineSwing.get()
+            );
+        } else {
+            vertDigPacketMine.cancel(mc);
+            dug = vertDigBreaker.mine(mc, p, below);
+        }
+        if (dug) {                                    // true = 这一格已经没了 → 下一格重新开始
+            resetVerticalDigDrivers(false);
         }
         waitTicks++;
         if (waitTicks % 100 == 0) {
             System.out.println("[古城飞行] 垂直下挖进行中：y=" + p.getBlockY() + " → 箱顶 " + targetY
                 + "（还差 " + (p.getBlockY() - targetY) + " 格），脚下方块=" + st.getBlock()
-                + "，本格已挖 " + vertDigBreaker.ticks() + " tick");
+                + "，本格已挖 " + verticalDigElapsedTicks() + " tick，驱动="
+                + (packetMineEnabled.get() ? "PacketMine" : "BlockBreaker"));
         }
     }
 
@@ -4931,6 +5015,7 @@ public class AncientCityFly extends Module {
      */
     private void handOverToExecutorBecauseLocked(String why) {
         ClientPlayerEntity p = mc.player;
+        resetVerticalDigDrivers(true);
         BaritoneBridge.cancel(BaritoneBridge.getPrimary());
         lastDigGoal = null;
         releaseMoveKeys();
@@ -4971,6 +5056,7 @@ public class AncientCityFly extends Module {
      */
     private void abortCityForShaftFluid(BlockPos shaftCol, String why) {
         ClientPlayerEntity p = mc.player;
+        resetVerticalDigDrivers(true);
         if (p == null || mc.world == null || currentCity == null) return;
         ChestTest ex = executor();
         if (ex != null && ex.isExternalSession()) {
