@@ -300,6 +300,11 @@ public final class ElytraControlLaw {
             boolean hoverAssist = hovering && hoverAltitudeAssist
                 && Double.isFinite(hoverAltitudeTargetY)
                 && player.getY() < hoverAltitudeTargetY - 0.02;
+            // 近航点抑制只能压制平飞/转弯烟花；纯向上爬升仍必须有推力，
+            // 否则服务端每拍把人往下拉，飞机会卡在第一个竖直航点。
+            boolean verticalClimbAssist = !hovering && engine.dirFly
+                && engine.dirPitch <= -75.0f && realVector.y > 0.05;
+            boolean altitudeAssist = hoverAssist || verticalClimbAssist;
             if (hoverAssist) {
                 // 开箱操作会把真实视角转向箱底；高度支持必须独立朝上，
                 // 但静默转头只存在于本 tick 的发包窗口，不会影响开箱瞄准。
@@ -310,15 +315,16 @@ public final class ElytraControlLaw {
             lastAimYaw = aimYaw;
             // ★2.6.260：律模式此前没有读取 fireworkSuppressed，导致收速/对位/开箱门控
             // 只对旧的甲飞路径有效，律仍持续加推力。
-            if (!engine.fireworkSuppressed || hoverAssist) {
+            if (!engine.fireworkSuppressed || altitudeAssist) {
                 fireworkSuppressedLogged = false;
                 if (player.age - lastFireworkGateLogAge >= 40) {
                     lastFireworkGateLogAge = player.age;
                     System.out.println(String.format(
                         "%s [烟花门控] decision=launch caller=%s wpDist=%.2f suppressed=%b "
-                            + "hoverAssist=%b targetY=%.2f cmdSpeed=%.3f actualH=%.3f",
+                            + "hoverAssist=%b climbAssist=%b targetY=%.2f cmdSpeed=%.3f actualH=%.3f",
                         tag, debugCaller, debugWaypointDistance,
-                        engine.fireworkSuppressed, hoverAssist, hoverAltitudeTargetY,
+                        engine.fireworkSuppressed, hoverAssist, verticalClimbAssist,
+                        hoverAltitudeTargetY,
                         Math.max(engine.dirSpeed, amountFloor),
                         Math.hypot(player.getVelocity().x, player.getVelocity().z)));
                 }
@@ -335,7 +341,8 @@ public final class ElytraControlLaw {
                 fireworkSuppressedLogged = true;
                 lastFireworkGateLogAge = player.age;
                 System.out.println(String.format(
-                    "%s [烟花门控] decision=skip caller=%s wpDist=%.2f suppressed=true hoverAssist=false "
+                    "%s [烟花门控] decision=skip caller=%s wpDist=%.2f suppressed=true "
+                        + "hoverAssist=false climbAssist=false "
                         + "cmdSpeed=%.3f actualH=%.3f",
                     tag, debugCaller, debugWaypointDistance,
                     Math.max(engine.dirSpeed, amountFloor),
