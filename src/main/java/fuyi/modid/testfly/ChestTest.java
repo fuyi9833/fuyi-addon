@@ -619,6 +619,15 @@ public class ChestTest extends Module {
     /** 起飞后竖直离井：脚底起点与引导 tick。 */
     private double takeoffGuideStartY = Double.NaN;
     private int takeoffGuideTicks = 0;
+    /** 普通航线竖向控制器：按拐点锁住俯仰符号，不再逐拍翻面。 */
+    private int routeVerticalIdx = -1;
+    private float routeVerticalYaw = 0.0f;
+    private float routeVerticalPitch = 90.0f;
+    /** 箱顶开箱控制器：进入最终箱列后完全脱离普通航线控制器。 */
+    private boolean chestTerminalControllerActive = false;
+    private float chestTerminalYaw = 0.0f;
+    private float chestTerminalPitch = -90.0f;
+    private int chestTerminalTicks = 0;
     private double dropStartY = 0;
     private float dropHealth = 0;
     /**
@@ -801,7 +810,8 @@ public class ChestTest extends Module {
     /**
      * ★2.6.46（用户裁定）：这里曾有三个"额外的东西"——末段专用的 {@code settleSlewWp / settleSlewPitch}
      * 俯仰限速现场、{@code hoverAtFinalWp} 进圈锁 aim、{@code slewSettlePitch()} 方法，
-     * 全部删除。末段竖直现在和中途竖直<b>共用同一段代码</b>（见 injectSegmentVelocity 的 PURE_VERTICAL），
+     * 全部删除。末段开箱与中途竖向现在由 {@link #injectChestTerminalVelocity} 和
+     * {@link #injectRouteVerticalVelocity} 分开接管，避免普通航线状态泄漏到箱顶末段。
      * 不再分叉；末段俯仰角由此恢复成中途那条路的 ±90，律注入的横向分量回到 0。
      */
     /**
@@ -2761,6 +2771,13 @@ public class ChestTest extends Module {
         plannerStartMustBeExact = false;
         takeoffGuideStartY = Double.NaN;
         takeoffGuideTicks = 0;
+        routeVerticalIdx = -1;
+        chestTerminalControllerActive = false;
+        chestTerminalTicks = 0;
+        routeVerticalYaw = 0.0f;
+        routeVerticalPitch = 90.0f;
+        chestTerminalYaw = 0.0f;
+        chestTerminalPitch = -90.0f;
         plannerCorridor = null;
         plannerWaiver = FlightCorridor.NONE;
         hoverGoal = null;
@@ -3054,6 +3071,13 @@ public class ChestTest extends Module {
         walkRetried = false;
         walkPathSent = false;      // ★2.3.41 ③：走正的男中音寻路状态按目标复位
         walkPathResent = false;
+        routeVerticalIdx = -1;
+        chestTerminalControllerActive = false;
+        chestTerminalTicks = 0;
+        routeVerticalYaw = 0.0f;
+        routeVerticalPitch = 90.0f;
+        chestTerminalYaw = 0.0f;
+        chestTerminalPitch = -90.0f;
         engine.dirFly = false;
     }
 
@@ -5409,7 +5433,8 @@ public class ChestTest extends Module {
         }
 
         // ① 拐点：到点即切段 + 清速度（同一 tick 内完成，绝不留惯性冲过去）
-        if (wpIdx < waypoints.size() - 1 && cornerReached(p, wpIdx)) {
+        boolean chestTerminalNow = shouldUseChestTerminalControl(p);
+        if (!chestTerminalNow && wpIdx < waypoints.size() - 1 && cornerReached(p, wpIdx)) {
             int arrived = wpIdx;
             boolean uniqueTick = lastCornerAdvanceAge != p.age;
             boolean exitClear = segmentConnectionClear(arrived, arrived + 1);
@@ -6089,7 +6114,122 @@ public class ChestTest extends Module {
      * 另外接近转向拐点时按 {@link CornerApproach#approachSpeed} 把速度压到引擎下限，
      * 保证"一步 0.6 格"必定落进到达阈值。
      */
+    /**
+     * 飞行姿态分派器：中途竖向、普通水平航线、箱顶开箱是三个互斥控制器。
+     * 进入箱顶范围后不再经过普通航线的拐点/yaw 重算逻辑。
+     */
     private CornerApproach.Aim injectSegmentVelocity(ClientPlayerEntity p) {
+        if (shouldUseChestTerminalControl(p)) {
+            return injectChestTerminalVelocity(p);
+        }
+        if (!entryLanding && !exitFlight && isVerticalSegment(wpIdx)) {
+            return injectRouteVerticalVelocity(p);
+        }
+        return injectRouteHorizontalVelocity(p);
+    }
+
+    private boolean shouldUseChestTerminalControl(ClientPlayerEntity p) {
+        if (p == null || chest == null || waypoints == null || waypoints.isEmpty()
+                || entryLanding || exitFlight) return false;
+        if (chestTerminalControllerActive) return true;
+        if (wpIdx != waypoints.size() - 1) return false;
+        Vec3d finalWp = waypoints.get(waypoints.size() - 1);
+        return p.getPos().distanceTo(finalWp) <= FINE_APPROACH_DIST;
+    }
+
+    /**
+     * 箱顶专用控制器：与「2.6.262 开箱部分」一致，只用水平对位、固定俯仰符号和
+     * 旧版停稳阈值。它不读取普通航线的 needClimb/verticalMove，也不会调用 turnAtCorner。
+     */
+    private CornerApproach.Aim injectChestTerminalVelocity(ClientPlayerEntity p) {
+        Vec3d wp = waypoints.get(waypoints.size() - 1);
+        double dx = chest.getX() + 0.5 - p.getX();
+        double dz = chest.getZ() + 0.5 - p.getZ();
+        double h = Math.hypot(dx, dz);
+        double verticalError = wp.y - (p.getY() + ALIGN_REF_HEIGHT);
+
+        if (!chestTerminalControllerActive) {
+            chestTerminalControllerActive = true;
+            chestTerminalYaw = MathHelper.wrapDegrees(
+                (float) Math.toDegrees(Math.atan2(-dx, dz)));
+            chestTerminalPitch = verticalError >= 0 ? -90.0f : 90.0f;
+            chestTerminalTicks = 0;
+            System.out.println(String.format(logTag
+                + " [箱顶控制器] 接管 wp=%d/%d：水平偏移 %.2f 格，高度差 %.2f 格",
+                wpIdx + 1, waypoints.size(), h, verticalError));
+        }
+
+        if (h > 0.30) {
+            float yaw = MathHelper.wrapDegrees(
+                (float) Math.toDegrees(Math.atan2(-dx, dz)));
+            double speed = Math.min(0.15, Math.max(0.05, h * 0.45));
+            aimFly(yaw, 0.0f);
+            engine.hoverFreeze = false;
+            engine.dirFly = true;
+            engine.dirSpeed = speed;
+            return CornerApproach.Aim.LEVEL_ALIGN;
+        }
+
+        // 固定 yaw；高度方向使用 0.6 格回差，避免越过目标层后逐拍翻 +/-90。
+        if (verticalError > 0.6) chestTerminalPitch = -90.0f;
+        else if (verticalError < -0.6) chestTerminalPitch = 90.0f;
+        double speed = MathHelper.clamp(Math.abs(verticalError) * 0.45, OPEN_HOLD_V, 0.35);
+        aimFly(chestTerminalYaw, chestTerminalPitch);
+        engine.hoverFreeze = false;
+        engine.dirFly = true;
+        engine.dirSpeed = speed;
+        chestTerminalTicks++;
+
+        if (chestTerminalTicks == 1 || chestTerminalTicks % 10 == 0) {
+            System.out.println(String.format(logTag
+                + " [箱顶控制器] 竖直对准：水平 %.2f 格、高度差 %.2f、pitch=%.0f、vy=%.3f",
+                h, verticalError, chestTerminalPitch, p.getVelocity().y));
+        }
+        return CornerApproach.Aim.PURE_VERTICAL;
+    }
+
+    /** 普通航线竖向控制器：先水平对正，再锁定 yaw 与俯仰符号直到离开本竖向段。 */
+    private CornerApproach.Aim injectRouteVerticalVelocity(ClientPlayerEntity p) {
+        Vec3d wp = waypoints.get(wpIdx);
+        Vec3d from = p.getPos().add(0.0, ALIGN_REF_HEIGHT, 0.0);
+        double dx = wp.x - from.x;
+        double dz = wp.z - from.z;
+        double h = Math.hypot(dx, dz);
+        double dy = wp.y - from.y;
+
+        if (h > 0.20) {
+            float yaw = MathHelper.wrapDegrees(
+                (float) Math.toDegrees(Math.atan2(-dx, dz)));
+            double speed = Math.min(0.15, Math.max(0.05, h * 0.45));
+            aimFly(yaw, 0.0f);
+            engine.hoverFreeze = false;
+            engine.dirFly = true;
+            engine.dirSpeed = speed;
+            verticalAlignActive = true;
+            return CornerApproach.Aim.LEVEL_ALIGN;
+        }
+
+        verticalAlignActive = false;
+        if (routeVerticalIdx != wpIdx) {
+            routeVerticalIdx = wpIdx;
+            routeVerticalYaw = p.getYaw();
+            routeVerticalPitch = dy >= 0.0 ? -90.0f : 90.0f;
+            System.out.println(String.format(logTag
+                + " [航线竖向控制器] 接管拐点 %d/%d：高度差 %.2f，俯仰 %.1f",
+                wpIdx + 1, waypoints.size(), dy, routeVerticalPitch));
+        }
+        if (dy > 0.6) routeVerticalPitch = -90.0f;
+        else if (dy < -0.6) routeVerticalPitch = 90.0f;
+
+        double speed = MathHelper.clamp(Math.abs(dy) * 0.5, 0.25, 0.60);
+        aimFly(routeVerticalYaw, routeVerticalPitch);
+        engine.hoverFreeze = false;
+        engine.dirFly = true;
+        engine.dirSpeed = speed;
+        return CornerApproach.Aim.PURE_VERTICAL;
+    }
+
+    private CornerApproach.Aim injectRouteHorizontalVelocity(ClientPlayerEntity p) {
         Vec3d from = p.getPos().add(0.0, ALIGN_REF_HEIGHT, 0.0);
         Vec3d wp = waypoints.get(wpIdx);
         if (p.age - lastTurnAge <= 3 && lastTurnDir.lengthSquared() > 1.0E-8) {
@@ -6240,6 +6380,12 @@ public class ChestTest extends Module {
         //   把这一段的**速度上限压到 0.15**（0.6 宽的人 + 1 格宽的井，步长必须小于列心容差 0.2 才停得住）。
         //   旧写法 everywhere 都是 0.45 的地板，一步 0.45 格必然冲过列心；实跑 17:00:48
         //   就是"偏移 0.48 格、水平速度 1.084"直接扎进井口，随后被服务端按回、速度归零。
+        boolean nextSegmentVertical = wpIdx + 1 < waypoints.size() && isVerticalSegment(wpIdx + 1)
+            && from.distanceTo(wp) <= 1.5;
+        if (nextSegmentVertical) {
+            // 竖向拐点前先把横速降到可连续切换的范围，避免到点后突然清零触发服务端校正。
+            speed = Math.min(speed, 0.15);
+        }
         boolean fineApproach = finalWaypoint && horizNow <= FINE_APPROACH_DIST;
         if (fineApproach) {
             speed = Math.min(speed, FINE_APPROACH_SPEED);
@@ -6458,9 +6604,7 @@ public class ChestTest extends Module {
         //   而 LEVEL_ALIGN / 平飞有水平分量，一扭真实朝向就变成"注入方向(yaw) ≠ 服务端按真实视角
         //   重算的方向" → 服务端把人往墙那边拽（实跑 2026-11-04 15:5x：`发烟花方向 yaw=90` 与
         //   注入 `dirYaw=-90` 相反，紧接着就是一串同轴位置校正）。
-        if (aim == CornerApproach.Aim.PURE_VERTICAL) {
-            faceAwayFromWall(p);
-        }
+        // 竖向控制器自己锁 yaw；这里再扭真实朝向会与服务端预测分叉。
         return aim;
     }
 
