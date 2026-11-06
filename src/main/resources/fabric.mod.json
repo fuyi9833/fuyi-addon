@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "fuyi",
+  "version": "${version}",
+  "name": "Fuyi",
+  "description": "望昭阳宫殿孤鸿没，\n想沉香亭北繁华歇。",
+  "authors": ["fuyi"],
+  "environment": "client",
+  "entrypoints": {
+    "meteor": ["fuyi.modid.Addon"]
+  },
+  "mixins": [
+    "fuyi.mixins.json"
+  ],
+  "accessWidener": "fuyi.accesswidener",
+  "depends": {
+    "java": ">=21",
+    "minecraft": "${minecraft_version}",
+    "meteor-client": "*"
+  },
+  "custom": {
+    "meteor-client:color": "225,25,25"
+  }
+}

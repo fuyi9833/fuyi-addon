@@ -1,0 +1,200 @@
+import java.util.Properties
+
+plugins {
+    id 'fabric-loom' version '1.14.10'
+    id 'maven-publish'
+}
+
+// ============ 多版本支持 ============
+// 默认构建 1.21.8；指定其它版本：./gradlew build -Pminecraft_version=1.21.1
+def versionsDir = file('versions')
+def currentMcVersion = project.findProperty('minecraft_version')?.toString() ?: project.minecraft_version
+println "[fuyi] 目标 Minecraft 版本: $currentMcVersion"
+// 数值化（1211 / 1214 / 1218 / 12111），下面多处按版本做能力判断
+def mcVersionNum = currentMcVersion.replace('.', '').toInteger()
+
+def verProps = new Properties()
+def verFile = file("versions/${currentMcVersion}.properties")
+if (verFile.exists()) {
+    verFile.withInputStream { verProps.load(it) }
+}
+
+// accesswidener 按版本生成：1.21.1/1.21.4 移除 1.21.8 特有字段（ClientPlayerEntity.lastPlayerInput，PlayerInput 类型 1.21.5+ 才有）
+def awSourceFile = file('src/main/resources/fuyi.accesswidener')
+def awForVersion = file("build/generated/fuyi-${currentMcVersion}.accesswidener")
+awForVersion.parentFile.mkdirs()
+awForVersion.text = awSourceFile.readLines().findAll { line ->
+    !(line.contains('lastPlayerInput') && mcVersionNum < 1215)
+}.join('\n') + '\n'
+
+version = project.mod_version
+group = project.maven_group
+base {
+    archivesName = "${project.archives_base_name}-${currentMcVersion}"
+}
+
+loom {
+    accessWidenerPath = awForVersion
+}
+
+repositories {
+    maven { url = "https://maven.meteordev.org/releases" }
+    maven { url = "https://maven.meteordev.org/snapshots" }
+    maven { url = "https://api.modrinth.com/maven" }
+    mavenCentral()
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${currentMcVersion}"
+    // 1.21.11 是 Yarn 最后一个混淆版本（其 yarn 用 unpick v4，需 Loom ≥ 1.11）。
+    // Loom 1.16+ 移除了 yarn 用户 API（mappings 配置/yarnMappings 均不可用），强制 mojmap；
+    // 但本源码基于 yarn 语义名，mojmap 包结构差异巨大（如 net.minecraft.util.math→core/world.phys）。
+    // 故退回仍保留 yarn 字符串写法(1.15.5)的 Loom，与各版本 properties 的 yarn_mappings 对应。
+    def yarnV = verProps.getProperty('yarn_mappings', project.yarn_mappings)
+    mappings "net.fabricmc:yarn:${yarnV}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${verProps.getProperty('loader_version', project.loader_version)}"
+
+    // ★照搬 SlimefunHelper(1.21.4) 需要的外部编译期依赖（运行期由玩家自己装）
+    compileOnly files('D:/fuyi端/_sfh_1218/SlimefunHelper-1.21.8-backport/libs/jsmacros-1.21-1.9.3.jar')
+    compileOnly files('D:/fuyi端/_sfh_1218/SlimefunHelper-1.21.8-backport/libs/jsmacros-1.21-js-extension.jar')
+    compileOnly files('libs/snakeyaml-2.3.jar')
+    compileOnly files('libs/pinyin-0.4.0.jar')
+    compileOnly files('E:/PCL/PCL/.minecraft/versions/1.21.8-Fabric 0.17.3/mods/[Xaero的世界地图] XaerosWorldMap_1.39.13_Fabric_1.21.8.jar')
+    compileOnly files('E:/PCL/PCL/.minecraft/versions/1.21.8-Fabric 0.17.3/mods/[Xaero的小地图] Xaeros_Minimap_25.2.16_Fabric_1.21.8.jar')
+    compileOnly files('E:/PCL/PCL/.minecraft/versions/1.21.8-Fabric 0.17.3/mods/[Xaero的地图增强] XaeroPlus-2.29.0+fabric-1.21.8-WM1.39.13-MM25.2.16.jar')
+    compileOnly files('E:/PCL/PCL/.minecraft/versions/1.21.8-Fabric 0.17.3/mods/ViaVersion-5.11.0.jar')
+    compileOnly files('E:/PCL/PCL/.minecraft/versions/1.21.8-Fabric 0.17.3/mods/ViaFabricPlus-4.2.5.jar')
+    compileOnly files('E:/PCL/PCL/.minecraft/versions/1.21.8-Fabric 0.17.3/mods/[输入法冲突修复] IMBlocker-5.4.6-fabric+1.17-1.21.8.jar')
+    // ★照搬 SlimefunHelper 需要的 Lombok（1.18.30，本地 libs，保证离线可编译）
+    compileOnly files('libs/lombok-1.18.30.jar')
+    annotationProcessor files('libs/lombok-1.18.30.jar')
+    // 彗星本体（运行期依赖，构建期可见）
+    modImplementation "meteordevelopment:meteor-client:${verProps.getProperty('meteor_version', project.meteor_version)}"
+    // Baritone：仅编译期可见，运行期需玩家自行安装（按需启用）
+    modCompileOnly "meteordevelopment:baritone:${verProps.getProperty('baritone_version', project.baritone_version)}"
+
+    // Fabric 命令 API（/fuyi 指令用 CommandRegistrationCallback 注册真正的 Minecraft 命令）。
+    // 仅编译期可见：运行期由 meteor-client 依赖的 fabric-api 提供这些类，不重复打包。
+    modCompileOnly "net.fabricmc.fabric-api:fabric-api:${verProps.getProperty('fabric_api_version', '0.136.1+1.21.8')}"
+
+    // Litematica（投影）：「自动建造」模块需要读取已放置的投影（WorldSchematic / SchematicPlacement）。
+    // 同样仅编译期可见，运行期玩家自行安装 Litematica（Addon 里按类存在与否注册模块）。
+    // 1.21.8+ 的 Litematica 才提供 getSubRegionBoxes / getSelectedSchematicPlacement 等 API，
+    // 故仅 1.21.8+ 引入（源码侧也按版本 exclude，低版本构建不会碰到这些类）。
+    if (mcVersionNum >= 1218) {
+        modCompileOnly "maven.modrinth:litematica:${verProps.getProperty('litematica_version', '0.23.4')}"
+        // Litematica 的 Modrinth POM 不声明依赖，需显式补上 malilib（同为编译期可见）。
+        modCompileOnly "maven.modrinth:malilib:${verProps.getProperty('malilib_version', '0.25.5')}"
+    }
+}
+
+// ============ 版本专属实现过滤 ============
+// 仅编译「版本号 ≤ 目标 MC 版本」的 最高一份 impl；其余 exclude，
+// 并生成 fuyi.modid.gen.ImplRegistry（接口 FQN -> 实现 FQN），运行时由 DV 查表。
+def srcRoot = file('src/main/java')
+def genDir = file('build/generated/java')
+def chosenImpls = [:] as Map<String, String>
+
+sourceSets {
+    main {
+        java {
+            srcDir genDir
+            def implBase = new File(srcRoot, 'fuyi/modid/impl')
+            if (implBase.exists()) {
+                def verMap = [:]   // fileName -> [versionNumbers]
+                def fileMap = [:]  // fileName+ver -> File
+                implBase.listFiles().each { vDir ->
+                    if (vDir.isDirectory()) {
+                        def vnum = (vDir.name - 'v').toInteger()
+                        vDir.eachFileRecurse(groovy.io.FileType.FILES) { f ->
+                            if (f.name.endsWith('.java')) {
+                                def list = verMap.get(f.name, [])
+                                list.add(vnum)
+                                verMap[f.name] = list
+                                fileMap["${f.name}${vnum}"] = f
+                            }
+                        }
+                    }
+                }
+                def curNum = currentMcVersion.replace('.', '').toInteger()
+                verMap.each { fname, vs ->
+                    def sorted = vs.sort(false) { a, b -> b <=> a }
+                    def picked = -1
+                    sorted.each { v ->
+                        if (picked == -1 && v <= curNum) {
+                            picked = v
+                        } else {
+                            def f = fileMap["${fname}${v}"]
+                            def rel = srcRoot.toURI().relativize(f.toURI()).getPath()
+                            exclude(rel)
+                            println "[fuyi] 排除实现: $rel"
+                        }
+                    }
+                    if (picked != -1) {
+                        // impl 文件名 -> 接口简单名（当两者不同时在此映射，避免同名符号歧义）
+                        def ifaceMap = ['ShulkerContainerImpl': 'ShulkerBoxReader', 'FoodDetectorImpl': 'FoodDetector', 'OminousBottleAmplifierImpl': 'OminousBottleReader', 'McApiImpl': 'McApi']
+                        def fnameMinusJava = fname - '.java'
+                        def ifaceSimple = ifaceMap.get(fnameMinusJava, fnameMinusJava)
+                        def iface = "fuyi.modid.${ifaceSimple}"
+                        def implFqn = "fuyi.modid.impl.v${picked}.${fnameMinusJava}"
+                        chosenImpls[iface] = implFqn
+                        println "[fuyi] 选用实现: $iface -> $implFqn"
+                    }
+                }
+            }
+            // ============ 1.21.8 专属模块排除 ============
+            // ancient（古城搜索/古城标记）与 testfly（开箱测试/增强甲飞）按 1.21.8 的 API 编写
+            //（PlayerInput、RegistryLoader、isGliding 等 1.21.5+ 才有），1.21.1/1.21.4 构建不编译，
+            // 运行时 Addon 反射注册不到自然跳过；自动宝库等老功能保持可用（Baritone 按目标版本读取）。
+            if (mcVersionNum < 1215) {
+                exclude('fuyi/modid/ancient/**')
+                exclude('fuyi/modid/testfly/**')
+                // elytra（鞘翅控制）复用 ancient/fly 的 TravelEvent 做速度注入点，
+                // 该事件类本身就在 ancient 下被排除，故一并不编译。
+                exclude('fuyi/modid/elytra/**')
+                println "[fuyi] 排除 1.21.8 专属模块: ancient/**, testfly/**, elytra/**"
+            }
+            // 自动建造依赖 Litematica 的投影 API（getSubRegionBoxes 等仅 1.21.8+ 提供），
+            // 且依赖块在 1.21.8 以下不引入 litematica -> 低版本必须整类排除。
+            if (mcVersionNum < 1218) {
+                exclude('fuyi/modid/AutoBuild.java')
+                println "[fuyi] 排除 1.21.8 专属模块: AutoBuild"
+            }
+        }
+    }
+}
+
+// 生成版本实现注册表（供 DV 运行时查表，无需第三方反射库）
+task generateImplRegistry {
+    def outFile = file("$genDir/fuyi/modid/gen/ImplRegistry.java")
+    inputs.property('chosen', chosenImpls.toString())
+    outputs.file(outFile)
+    doLast {
+        def sb = new StringBuilder()
+        sb << "package fuyi.modid.gen;\n\n"
+        sb << "import java.util.Map;\n\n"
+        sb << "public final class ImplRegistry {\n"
+        def entries = chosenImpls.collect { k, v -> "\"${k}\", \"${v}\"" }.join(", ")
+        sb << "    public static final Map<String, String> REGISTRY = Map.of(${entries});\n"
+        sb << "}\n"
+        outFile.parentFile.mkdirs()
+        outFile.text = sb.toString()
+        println "[fuyi] 已生成 ImplRegistry（${chosenImpls.size()} 条）"
+    }
+}
+tasks.named('compileJava') { dependsOn generateImplRegistry }
+
+processResources {
+    def propertyMap = [
+        "version"          : project.version,
+        "minecraft_version": currentMcVersion
+    ]
+    inputs.properties(propertyMap)
+    filesMatching("fabric.mod.json") {
+        expand propertyMap
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.encoding = "UTF-8"
+}
