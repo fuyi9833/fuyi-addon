@@ -2530,6 +2530,14 @@ public class ChestTest extends Module {
         airEntryPending = false;
         this.airEntryChest = null;
         resetRunState();
+        entryRoute = null;
+        entryClimbedToC = false;
+        entryCDBest = Double.MAX_VALUE;
+        entryCDStall = 0;
+        entryLiftFloor = 0;
+        entryNearAltitudeRecovering = false;
+        entrySettling = false;
+        entrySettleTicks = 0;
         engageFlightStack();
         subscribeExternalRenderer();
         chest = goal;                     // null = 等竖井选址；非 null = 入城落地的目标格
@@ -2562,6 +2570,7 @@ public class ChestTest extends Module {
         entryHoldTicks = 0;
         entrySettling = false;      // ★2.6.131：关鞘后"静止一小会"同样从零开始
         entrySettleTicks = 0;
+        entryNearAltitudeRecovering = false;
         entryRoute = null;          // ★2.6.137：新的飞行段 → A→C→D→B 折线作废
         shaftPartialLeg = false;
         shaftFallbackHops = 0;
@@ -4135,16 +4144,6 @@ public class ChestTest extends Module {
         int dxT = entryRoute.dx(), dzT = entryRoute.dz();
         double hv = Math.hypot(p.getVelocity().x, p.getVelocity().z);
 
-        // ① A → C：先竖直爬到 C 的高度（C 与玩家同 XZ）
-        // ★2.6.156（21:31:55–21:32:16 实跑：cy=145、B=140，阈值正好 144.4，人在 144.4 上下每拍
-        //   在"爬到 C"和"降到 B"两支之间来回切，抖了 18 秒）：**到过 C 就闩死**，绝不再回爬。
-        if (p.getY() >= cy - 0.6) entryClimbedToC = true;
-        if (!entryClimbedToC && p.getY() < cy - 0.6) {
-            aimFly(p.getYaw(), -90.0f);
-            engine.dirFly = true;
-            engine.dirSpeed = 0.5;
-            return;
-        }
         // ② C → D：同高度平飞（CD 同 Y），到 D 列心且停稳 →
         //    ★2.6.137：**不再急着关鞘**。D 正下方到 B 这段是竖井列，直接竖直往下飞（pitch 90），
         //    落到 chest（B 上方那一格）就收工。这样既不会"关鞘卡在半山腰"，也省掉一次落地。
@@ -4161,8 +4160,10 @@ public class ChestTest extends Module {
         //   落地水也来不及）。现在改成"玩家比目标高多少"，正数 = 还要下降。
         double dyDown = p.getY() - chest.getY();
         boolean overColumn = horiz <= ENTRY_HOLD_ALIGN;
+        boolean nearColumn = horiz <= FINE_APPROACH_DIST;
         // ② D → B：到列心后竖直下降到 chest（= B 上方那一格），**这一步没走完绝不收工**
         if (overColumn && dyDown > 0.8) {
+            entryCDStall = 0;
             aimFly(p.getYaw(), 90.0f);
             engine.dirFly = true;
             engine.dirSpeed = 0.45;
@@ -4173,12 +4174,82 @@ public class ChestTest extends Module {
             }
             return;
         }
-        // ③ 到列心 + 到达高度 → 收工（landed 一律 true，绝不再交回 ElytraFlight 去落地水）
+        // ③ 到列心 + 到达高度 → 先关鞘稳住，真正踩地后才收工。不能在空中把“到点”当成“落地”。
         if (overColumn && dyDown <= 0.8) {
+            entryCDStall = 0;
+            if (p.isOnGround()) {
+                finishEntryLanding(p, "已落到竖井列顶端方块", true);
+                return;
+            }
             System.out.println(String.format(logTag
-                + " 入城落地段：已到 D 列心且落到 B 上方（脚 y=%.2f / 目标 y=%d / 水平速度 %.3f）→ 收工",
+                + " 入城落地段：已到 D 列心且进入 B 上方安全层（脚 y=%.2f / 目标 y=%d / 水平速度 %.3f）"
+                + " → 关鞘稳住，落地后再收工",
                 p.getY(), chest.getY(), hv));
-            finishEntryLanding(p, "已落到竖井列顶端（D→B 完成）", true);
+            releaseKeys();
+            engine.dirFly = false;
+            engine.hoverFreeze = false;
+            zeroHorizontalVelocity();
+            if (p.isGliding()) p.stopGliding();
+            entrySettling = true;
+            entrySettleTicks = 0;
+            return;
+        }
+        // 近目标时不能再把“水平没有继续缩小”当成撞墙抬升。历史上每次 21 tick 停滞都在这里
+        // 把 C 抬到目标上方十几格，随后又下降，形成旋转和上下飞。
+        if (nearColumn) {
+            entryCDStall = 0;
+            entryCDBest = Math.min(entryCDBest, horiz);
+            // 对位期间掉到目标层附近时先补回一点安全高度，避免横移过程中擦到井沿。
+            if (!entryNearAltitudeRecovering && p.getY() < chest.getY() + 2.5) {
+                entryNearAltitudeRecovering = true;
+            }
+            if (entryNearAltitudeRecovering) {
+                if (p.getY() >= chest.getY() + 5.0) {
+                    entryNearAltitudeRecovering = false;
+                } else {
+                    aimFly(p.getYaw(), -90.0f);
+                    engine.dirFly = true;
+                    engine.dirSpeed = 0.45;
+                    if (entryDirectTicks++ % 20 == 0) {
+                        System.out.println(String.format(logTag
+                            + " 入城落地段（近列保高）：脚 y=%.2f，目标 y=%d，距列心 %.2f 格 → 补到安全高度",
+                            p.getY(), chest.getY(), horiz));
+                    }
+                    return;
+                }
+            }
+            // 近距离按单轴对位：一次只修 X 或 Z，速度不超过剩余误差的一半。
+            double adx = Math.abs(tdx), adz = Math.abs(tdz);
+            float axisYaw;
+            double axisError;
+            if (adx >= adz) {
+                axisYaw = tdx >= 0.0 ? -90.0f : 90.0f;
+                axisError = adx;
+            } else {
+                axisYaw = tdz >= 0.0 ? 0.0f : 180.0f;
+                axisError = adz;
+            }
+            double speed = Math.min(FINE_APPROACH_SPEED, Math.max(0.04, axisError * 0.5));
+            aimFly(axisYaw, 0.0f);
+            engine.dirFly = true;
+            engine.dirSpeed = speed;
+            if (entryDirectTicks++ % 20 == 0) {
+                System.out.println(String.format(logTag
+                    + " 入城落地段（近列单轴对位）：距 D %.2f 格（dx=%.2f dz=%.2f），脚 y=%.2f，步长 %.2f",
+                    horiz, tdx, tdz, p.getY(), speed));
+            }
+            return;
+        }
+        // ① A → C：只有离目标列较远时才维护 C 高度。使用 2 格回差，达到一次后不会在阈值上逐拍互翻。
+        if (p.getY() >= cy - 0.6) {
+            entryClimbedToC = true;
+        } else if (entryClimbedToC && p.getY() < cy - 2.0) {
+            entryClimbedToC = false;
+        }
+        if (!entryClimbedToC && p.getY() < cy - 0.6) {
+            aimFly(p.getYaw(), -90.0f);
+            engine.dirFly = true;
+            engine.dirSpeed = 0.5;
             return;
         }
         // ④ 同高度平飞（pitch 0）：近处亚格级，远处全速
@@ -4219,6 +4290,8 @@ public class ChestTest extends Module {
     private static final int ENTRY_FLAT_MAX = 256;
     /** ★2.6.156：已经爬到过 C（A→C 只走一次，防止和 D→B 在 cy-0.6 这条线上每拍对打）。 */
     private boolean entryClimbedToC = false;
+    /** 近列保高使用 2.5→5 格回差，避免在阈值上来回切换。 */
+    private boolean entryNearAltitudeRecovering = false;
     /** ★2.6.159：C→D 平飞的"最好进度 / 停滞拍数 / 下一次规划的最低抬高"（撞墙就抬高层重规划）。 */
     private double entryCDBest = Double.MAX_VALUE;
     private int entryCDStall = 0;
@@ -7074,6 +7147,7 @@ public class ChestTest extends Module {
         entryHoldTicks = 0;
         entrySettling = false;      // ★2.6.131
         entrySettleTicks = 0;
+        entryNearAltitudeRecovering = false;
         shaftPartialLeg = false;
         shaftFallbackPoint = null;
         exitDescending = false;

@@ -116,8 +116,10 @@ public class AncientCityFly extends Module {
     public enum DigDownMode {
         /** 现状：交给男中音（Baritone）挖竖井到入口箱正上方。 */
         BARITONE("男中音竖井"),
-        /** 纯垂直下挖：默认由移植的 PacketMine 发包破块，关闭发包后可回退 BlockBreaker。 */
-        VERTICAL("垂直下挖(发包挖掘)");
+        /** 纯垂直下挖，使用 PacketMine 发包驱动。保留枚举名以兼容已保存的配置。 */
+        VERTICAL("竖直下挖(发包挖掘)"),
+        /** 纯垂直下挖，恢复旧稳定版的 BlockBreaker 逐 tick 正常挖掘。 */
+        VERTICAL_NORMAL("竖直下挖(正常挖掘)");
 
         private final String label;
 
@@ -400,56 +402,49 @@ public class AncientCityFly extends Module {
      * ★2.3.91（用户 2026-09-28 原话："将自动宝库的垂直下挖和顺着竖井返回地面增加进来作为可选择的模式，
      * 只不过更改下挖锁定的方块。"）：**入城下挖方式**。
      *
-     * <p>默认 = 现状（男中音竖井，`doEnterDig`）；选「垂直下挖(发包挖掘)」= 只破脚下方块、
-     * 视角朝下、零水平移动，并默认使用迁移自 SlimefunHelper 的 PacketMine 发包驱动；
+     * <p>默认 = 现状（男中音竖井，`doEnterDig`）；两种竖直下挖都只破脚下方块、视角朝下、
+     * 零水平移动，区别只在破块驱动：PacketMine 发包，或旧稳定版的 BlockBreaker 正常挖掘；
      * **下挖锁定的方块改成入口箱**（自动宝库锁的是第一个红陶瓦标记，古城没有）。
      */
     private final Setting<DigDownMode> digDownMode = sgGeneral.add(new EnumSetting.Builder<DigDownMode>()
         .name("入城下挖方式")
-        .description("男中音竖井 = Baritone 挖竖井到入口箱正上方；垂直下挖(发包挖掘) = 只破脚下方块、"
-            + "视角朝下、零水平移动，默认使用 PacketMine 发包破块（下挖锁定的方块 = 入口箱那一列）。")
+        .description("男中音竖井 = Baritone 挖竖井；竖直下挖(发包挖掘) = PacketMine 发包破块；"
+            + "竖直下挖(正常挖掘) = 旧稳定版 BlockBreaker 逐 tick 破块。两种竖直模式都只破脚下方块。")
         .defaultValue(DigDownMode.BARITONE)
         .build()
     );
 
     /**
      * SlimefunHelper PacketMine 的原参数口径：默认每 tick 1 个 STOP、挖掘阈值 0.7。
-     * 开关只影响「垂直下挖」；男中音模式仍由 Baritone 自己破块。
+     * 只影响「竖直下挖(发包挖掘)」；其余模式仍走各自原有的破块驱动。
      */
     private final SettingGroup sgPacketMine = settings.createGroup("下挖·发包挖掘");
-    private final Setting<Boolean> packetMineEnabled = sgPacketMine.add(new BoolSetting.Builder()
-        .name("启用")
-        .description("垂直下挖时使用 PacketMine 发包破块；关闭后回退到原来的 BlockBreaker 合规逐 tick 挖掘。")
-        .defaultValue(true)
-        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL)
-        .build()
-    );
     private final Setting<Integer> packetMineMultiple = sgPacketMine.add(new IntSetting.Builder()
         .name("每tick分包数量")
         .description("每 tick 对脚下方块发送多少个 STOP_DESTROY_BLOCK。默认 1（PacketMine 原默认值）。")
         .defaultValue(1).min(1).max(32).sliderRange(1, 10)
-        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .visible(this::usesPacketMine)
         .build()
     );
     private final Setting<Double> packetMineThreshold = sgPacketMine.add(new DoubleSetting.Builder()
         .name("挖掘阈值")
         .description("预测进度超过该值后才批量发送 STOP_DESTROY_BLOCK。默认 0.7；0 = 立即发送。")
         .defaultValue(0.7D).range(0.0D, 1.0D).sliderRange(0.0D, 0.98D)
-        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .visible(this::usesPacketMine)
         .build()
     );
     private final Setting<Boolean> packetMineRealBreak = sgPacketMine.add(new BoolSetting.Builder()
         .name("模拟真实破坏")
         .description("预测进度超过 0.98 时调用原版 breakBlock，让本地方块状态立即结算。默认关闭，与 PacketMine 原默认一致。")
         .defaultValue(false)
-        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .visible(this::usesPacketMine)
         .build()
     );
     private final Setting<Boolean> packetMineSwing = sgPacketMine.add(new BoolSetting.Builder()
         .name("摆手")
         .description("每个 STOP_DESTROY_BLOCK 前发送 HandSwingC2SPacket。默认关闭，与 PacketMine 原默认一致。")
         .defaultValue(false)
-        .visible(() -> digDownMode.get() == DigDownMode.VERTICAL && packetMineEnabled.get())
+        .visible(this::usesPacketMine)
         .build()
     );
 
@@ -752,6 +747,8 @@ public class AncientCityFly extends Module {
         autoEatEatingGraceTicks = 0;
         autoEatStateTicks = 0;
         autoEatNoUseTicks = 0;
+        autoEatOverUseTicks = 0;
+        autoEatWatchdogCooldownTicks = 0;
         resetPillarUpAll();          // ★② 本次会话的"垫高"状态（含"已放弃"）复位
         lastTrashKeepLog = null;     // ★① 本次会话重新允许打一次"保留垫方块"的说明日志
         // ★2.3.98（用户 2026-09-29 原话："当玩家开启鞘翅控制的时候，立即关闭古城飞行。"）：
@@ -845,6 +842,8 @@ public class AncientCityFly extends Module {
         autoEatEatingGraceTicks = 0;
         autoEatStateTicks = 0;
         autoEatNoUseTicks = 0;
+        autoEatOverUseTicks = 0;
+        autoEatWatchdogCooldownTicks = 0;
         // ★2.3.7（用户："为什么关闭功能了这些东西还是不关闭？！"）：
         //   ① **取消 Baritone**：挖竖井/上挖只在"到达或超时"才 cancel，中途关模块会让它的 Goal
         //      一直挂着、继续接管移动（你按 WASD 也没用）。这里必须显式取消。
@@ -2077,10 +2076,14 @@ public class AncientCityFly extends Module {
     private boolean yieldForEating() {
         ClientPlayerEntity p = mc.player;
         boolean eating = false;
-        try {
-            eating = p != null && fuyi.modid.supply.SlotUtil.isEating(p);
-        } catch (Throwable ignore) {
-            eating = false;
+        // 看门狗刚判定 AutoEat 卡死时，isUsingItem 往往还会残留若干 tick。
+        // 抑制窗口内必须让挖掘继续，否则“关闭 AutoEat”后仍会永远给同一个残留动作让位。
+        if (autoEatWatchdogCooldownTicks <= 0) {
+            try {
+                eating = p != null && fuyi.modid.supply.SlotUtil.isEating(p);
+            } catch (Throwable ignore) {
+                eating = false;
+            }
         }
         if (eating) {
             if (!eatYieldLogged) {
@@ -3740,11 +3743,15 @@ public class AncientCityFly extends Module {
         int surfaceY = loaded ? mc.world.getTopY(Heightmap.Type.MOTION_BLOCKING, cx, cz) : 0;
         boolean landed = flight.tick(mc, cx + 0.5, cz + 0.5, surfaceY, CRUISE_ALTITUDE);
         // ★2.6.112：先让 ElytraFlight 按**原来的降落代码**俯冲 + 抬头制动；
-        //   离地约 20 格时才切「开箱测试」的城内鞘翅平飞，平飞到竖井列顶端。
+        //   离**最终目标竖井列顶端**约 20 格时才切「开箱测试」的城内鞘翅平飞。
         //   竖井列若还没算出来，执行器先悬停等，算出来再平飞（见 driveEntryLanding）。
+        BlockPos entryTop = flight.isLandingNow() ? entryLandingShaftTop(p) : null;
+        int handoffClearance = entryTop == null ? Integer.MAX_VALUE
+            : (int) Math.ceil(p.getY() - (entryTop.getY() + 1.0));
         if (!landed && flight.isLandingNow()
-                && flight.groundDistBelow(mc, p) <= ENTRY_LAND_HANDOFF_HEIGHT) {
-            if (tryStartEntryLanding(p)) return;
+                && handoffClearance >= 0
+                && handoffClearance <= ENTRY_LAND_HANDOFF_HEIGHT) {
+            if (tryStartEntryLanding(p, entryTop)) return;
         }
         if (flight.consumeOceanAbort()) {
             // 目标落在水上（古城正常不会）→ 这次入城作废：换下一座城，**不**标记已探索
@@ -3794,7 +3801,7 @@ public class AncientCityFly extends Module {
      *
      * @return true = 已接管（本 tick 不要再 tick ElytraFlight）
      */
-    private boolean tryStartEntryLanding(ClientPlayerEntity p) {
+    private boolean tryStartEntryLanding(ClientPlayerEntity p, BlockPos top) {
         if (entryLandingAttempted) return false;
         if (chestQueue == null || chestQueue.isEmpty()) return false;
         ChestTest ex = executor();
@@ -3803,23 +3810,19 @@ public class AncientCityFly extends Module {
             System.out.println("[古城飞行] 入城落地段需要「开箱测试」执行器，但它正被你手动开着 → 不接管，继续原飞行");
             return false;
         }
-        int ground = flight.groundDistBelow(mc, p);
+        if (top == null) return false;
+        int clearance = (int) Math.ceil(p.getY() - (top.getY() + 1.0));
+        double horizontal = Math.hypot(p.getX() - (top.getX() + 0.5), p.getZ() - (top.getZ() + 0.5));
         entryLandingAttempted = true;
         entryLandingHandedOff = true;
         entryLandingTicks = 0;
         flight.releaseKeys(mc);
         takeoff.disarm(p);
-        BlockPos top = entryLandingShaftTop(p);
-        if (top != null) {
-            ex.startExternalEntryLanding(top);
-            System.out.println("[古城飞行] 离地 " + ground + " 格（≤ " + ENTRY_LAND_HANDOFF_HEIGHT
-                + "）→ 入城落地段交给「开箱测试」：平飞到竖井列 " + top.getX() + "," + top.getZ()
-                + " 顶端方块 " + fmt(top) + " 上落地（原降落已制动到 20 格，后面不再俯冲/落地水）");
-        } else {
-            ex.startExternalEntryLandingWaiting();
-            System.out.println("[古城飞行] 离地 " + ground + " 格（≤ " + ENTRY_LAND_HANDOFF_HEIGHT
-                + "）→ 入城落地段交给「开箱测试」，但竖井列还没算出来 → 先悬停等，算出来再平飞");
-        }
+        ex.startExternalEntryLanding(top);
+        System.out.println("[古城飞行] 距最终竖井列顶端 " + clearance + " 格（≤ "
+            + ENTRY_LAND_HANDOFF_HEIGHT + "，水平 " + String.format("%.1f", horizontal)
+            + " 格）→ 入城落地段交给「开箱测试」：竖井列 " + top.getX() + "," + top.getZ()
+            + " 顶端方块 " + fmt(top) + "（不再按当前脚下地形误判交接高度）");
         return true;
     }
 
@@ -3831,7 +3834,7 @@ public class AncientCityFly extends Module {
         if (p == null || chestQueue == null || chestQueue.isEmpty()) return null;
         BlockPos first = chestQueue.get(0);
         // 男中音竖井：下挖目标就是入口箱这一列，落点也取这一列的顶端方块。
-        if (digDownMode.get() != DigDownMode.VERTICAL) {
+        if (!isVerticalDigMode()) {
             return columnTopBlock(first.getX(), first.getZ());
         }
         // 垂直下挖：竖井列由 chooseSummitShaftColumn 选（入口箱列不合格时会选附近干净列），
@@ -3884,10 +3887,13 @@ public class AncientCityFly extends Module {
                 //   判"未落地"→ 交回 ElytraFlight → 又发 START_FALL_FLYING 弹出去 → 再掉下来 → 反复）：
                 //   **只要人站在竖井列顶端那一格上方（水平偏 ≤2.5、脚高与目标差 ≤2 格），就算落地成功**，
                 //   不再要求 onGround（A→C→D→B 走完时人本来就悬在方块上方 0.4 格）。
-                double hz = (p == null) ? 99 : Math.hypot(p.getX() - (entryLandingShaftTop(p) == null
-                    ? p.getX() : entryLandingShaftTop(p).getX() + 0.5),
-                    p.getZ() - (entryLandingShaftTop(p) == null ? p.getZ() : entryLandingShaftTop(p).getZ() + 0.5));
-                boolean atTop = p != null && hz <= 2.5;
+                BlockPos top = entryLandingShaftTop(p);
+                double hz = (p == null || top == null) ? 99
+                    : Math.hypot(p.getX() - (top.getX() + 0.5), p.getZ() - (top.getZ() + 0.5));
+                double targetFootY = top == null ? Double.NaN : top.getY() + 1.0;
+                boolean atTop = p != null && top != null && hz <= 2.5
+                    && p.getY() >= targetFootY - 0.15
+                    && p.getY() <= targetFootY + 1.25;
                 if (atTop) {
                     waitTicks = 0;
                     enterDigChestDone = false;
@@ -4004,8 +4010,8 @@ public class AncientCityFly extends Module {
         //   还没有记录时就用入口箱的 X/Z）从目标箱顶层到当前脚底只要有流体，立刻放弃本城。
         BlockPos firstChestForFluid = chestQueue.get(0);
         BlockPos fluidShaftCol = enterShaftColumn;
-        if (fluidShaftCol == null && digDownMode.get() != DigDownMode.VERTICAL) {
-            // 男中音模式没有单独记“选定竖井列”，它直接挖入口箱那一列；垂直下挖模式
+        if (fluidShaftCol == null && !isVerticalDigMode()) {
+            // 男中音模式没有单独记“选定竖井列”，它直接挖入口箱那一列；两种竖直下挖模式
             // 会先 chooseSummitShaftColumn 选一条干净列，预检放到 doEnterDigVertical 里做。
             fluidShaftCol = new BlockPos(firstChestForFluid.getX(), 0, firstChestForFluid.getZ());
         }
@@ -4047,7 +4053,7 @@ public class AncientCityFly extends Module {
         // ★2.3.94：选了「垂直下挖(照抄自动宝库)」→ 走 doEnterDigVertical()（只破脚下方块、视角恒定朝下、
         //   零水平移动；下挖锁定的方块 = 入口箱那一列）。默认仍是男中音竖井（现状）。
         //   ★2.3.95：不再有"半途改回男中音竖井"这条路（原来那个 vertDigGivenUp 兜底是我自己发明的，已删）。
-        if (digDownMode.get() == DigDownMode.VERTICAL) {
+        if (isVerticalDigMode()) {
             doEnterDigVertical();
             return;
         }
@@ -4424,8 +4430,22 @@ public class AncientCityFly extends Module {
      *   <li>超时 → 同样走上面那条守卫语义（照抄 {@code DIG_TIMEOUT*2}，:2799；不再用我自己定的 800）。</li>
      * </ol>
      */
+    private boolean isVerticalDigMode() {
+        DigDownMode mode = digDownMode.get();
+        return mode == DigDownMode.VERTICAL || mode == DigDownMode.VERTICAL_NORMAL;
+    }
+
+    /** 只有显式选择「竖直下挖(发包挖掘)」才触碰 PacketMine。 */
+    private boolean usesPacketMine() {
+        return digDownMode.get() == DigDownMode.VERTICAL;
+    }
+
+    private String verticalDigDriverName() {
+        return usesPacketMine() ? "PacketMine" : "BlockBreaker";
+    }
+
     private int verticalDigElapsedTicks() {
-        return packetMineEnabled.get() ? vertDigPacketMine.ticks() : vertDigBreaker.ticks();
+        return usesPacketMine() ? vertDigPacketMine.ticks() : vertDigBreaker.ticks();
     }
 
     private void resetVerticalDigDrivers(boolean abortPacketMine) {
@@ -4814,7 +4834,7 @@ public class AncientCityFly extends Module {
                 + "），该列从这一层到天顶**全空 ✓**（就是这条井）→ 开始纯垂直下挖；锁定层 = 入口箱 "
                 + fmt(first) + " 的箱顶 y=" + targetY
                 + "；只破脚下方块、视角恒定朝下、**不钉速度**（下落交给游戏），"
-                + "破块驱动=" + (packetMineEnabled.get() ? "PacketMine" : "BlockBreaker") + "；"
+                + "破块驱动=" + verticalDigDriverName() + "；"
                 + "竖井列**一旦出现流体，立即放弃本城，沿当前竖井竖直起飞去下一座**（★2.6.194）；"
                 + "只有按硬度/手持工具算出的超时仍没掉/真撞到不可破物，才交给「开箱测试」");
         }
@@ -4982,7 +5002,7 @@ public class AncientCityFly extends Module {
         //   见 BlockBreaker.timeoutTicks），不会把进度打断。
         holdBestToolFor(p, st);
         boolean dug;
-        if (packetMineEnabled.get()) {
+        if (usesPacketMine()) {
             vertDigBreaker.reset();
             dug = vertDigPacketMine.mine(
                 mc,
@@ -4994,6 +5014,7 @@ public class AncientCityFly extends Module {
                 packetMineSwing.get()
             );
         } else {
+            // 旧稳定版路径：BlockBreaker 每 tick 推进原版破坏状态，不发送 PacketMine STOP。
             vertDigPacketMine.cancel(mc);
             dug = vertDigBreaker.mine(mc, p, below);
         }
@@ -5005,7 +5026,7 @@ public class AncientCityFly extends Module {
             System.out.println("[古城飞行] 垂直下挖进行中：y=" + p.getBlockY() + " → 箱顶 " + targetY
                 + "（还差 " + (p.getBlockY() - targetY) + " 格），脚下方块=" + st.getBlock()
                 + "，本格已挖 " + verticalDigElapsedTicks() + " tick，驱动="
-                + (packetMineEnabled.get() ? "PacketMine" : "BlockBreaker"));
+                + verticalDigDriverName());
         }
     }
 
@@ -5759,8 +5780,13 @@ public class AncientCityFly extends Module {
     private int autoEatEatingGraceTicks = 0;
     private int autoEatStateTicks = 0;
     private int autoEatNoUseTicks = 0;
+    private int autoEatOverUseTicks = 0;
+    private int autoEatWatchdogCooldownTicks = 0;
     private static final int AUTO_EAT_STATE_MAX_TICKS = 160;
     private static final int AUTO_EAT_NO_USE_MAX_TICKS = 12;
+    private static final int AUTO_EAT_USE_MAX_TICKS = 80;
+    private static final int AUTO_EAT_OVER_USE_MAX_TICKS = 10;
+    private static final int AUTO_EAT_RESTART_COOLDOWN_TICKS = 100;
 
     /**
      * ★2.6.153（用户 2026-10-25："在勾选联动杀戮光环的情况下，只有下挖的时候才联动杀戮光环，
@@ -5793,6 +5819,10 @@ public class AncientCityFly extends Module {
     private void syncCometModulesByAction() {        // ★2.6.168（用户 2026-10-26："自动吃的开启时机还是不对，在竖井起飞的阶段还是开启了，
         // ★2.6.260：进食时不再跳过整个同步。AutoEat 的相位开关仍要正常执行，
         // 杀戮光环则在同一处按 eatingNow 强制 want=false；吃完后由同一套相位规则恢复。
+        if (autoEatWatchdogCooldownTicks > 0) {
+            autoEatWatchdogCooldownTicks--;
+        }
+        boolean autoEatSuppressed = autoEatWatchdogCooldownTicks > 0;
 
         //   我明确要求，只有下挖和滑翔阶段才开启，其余时候都是关闭"）：
         //   用**显式闩锁** shaftRising 标记"正在竖井起飞/上升"，不再靠 phase/gliding 猜 ——
@@ -5809,38 +5839,52 @@ public class AncientCityFly extends Module {
         boolean flyingToCity = phase == Phase.ENTER_FLY || phase == Phase.TAKEOFF;
         boolean highGlide = !rising && flyingToCity && mc.player != null
             && mc.player.isGliding();
-        boolean eatingNow = autoEatIsEating();
+        boolean eatingNow = !autoEatSuppressed && autoEatIsEating();
         if (eatingNow) {
             autoEatStateTicks++;
             boolean actualUse = false;
+            int itemUseTicks = 0;
             try {
                 actualUse = mc.player != null && fuyi.modid.supply.SlotUtil.isEating(mc.player);
+                itemUseTicks = mc.player == null ? 0 : mc.player.getItemUseTime();
             } catch (Throwable ignored) {
             }
             autoEatNoUseTicks = actualUse ? 0 : autoEatNoUseTicks + 1;
+            autoEatOverUseTicks = actualUse && itemUseTicks > AUTO_EAT_USE_MAX_TICKS
+                ? autoEatOverUseTicks + 1 : 0;
             if (autoEatStateTicks >= AUTO_EAT_STATE_MAX_TICKS
-                    || autoEatNoUseTicks >= AUTO_EAT_NO_USE_MAX_TICKS) {
+                    || autoEatNoUseTicks >= AUTO_EAT_NO_USE_MAX_TICKS
+                    || autoEatOverUseTicks >= AUTO_EAT_OVER_USE_MAX_TICKS) {
                 System.out.println("[古城飞行][进食看门狗] AutoEat 状态异常持续 " + autoEatStateTicks
-                    + " tick（连续未实际使用物品 " + autoEatNoUseTicks + " tick）→ 关闭卡住的 AutoEat，"
-                    + "恢复按相位同步杀戮光环");
+                    + " tick（连续未使用 " + autoEatNoUseTicks + " tick，物品使用时长 "
+                    + itemUseTicks + " tick）→ 强制停止残留使用、关闭 AutoEat，并抑制 "
+                    + AUTO_EAT_RESTART_COOLDOWN_TICKS + " tick，禁止同拍重开");
                 try {
                     AutoEat stuck = Modules.get().get(AutoEat.class);
                     if (stuck != null && stuck.isActive()) stuck.toggle();
                 } catch (Throwable ignored) {
                 }
+                try {
+                    if (mc.options != null && mc.options.useKey != null) {
+                        mc.options.useKey.setPressed(false);
+                    }
+                    if (mc.player != null && mc.player.isUsingItem()
+                            && mc.interactionManager != null) {
+                        mc.interactionManager.stopUsingItem(mc.player);
+                    }
+                } catch (Throwable ignored) {
+                }
                 eatingNow = false;
+                autoEatSuppressed = true;
+                autoEatWatchdogCooldownTicks = AUTO_EAT_RESTART_COOLDOWN_TICKS;
                 autoEatStateTicks = 0;
                 autoEatNoUseTicks = 0;
+                autoEatOverUseTicks = 0;
             }
         } else {
             autoEatStateTicks = 0;
             autoEatNoUseTicks = 0;
-        }
-        if (!eatingNow) {
-            try {
-                eatingNow = mc.player != null && fuyi.modid.supply.SlotUtil.isEating(mc.player);
-            } catch (Throwable ignored) {
-            }
+            autoEatOverUseTicks = 0;
         }
         if (cometLinkKillAura.get()) {
             boolean wantAura = digging && !eatingNow;
@@ -5859,8 +5903,9 @@ public class AncientCityFly extends Module {
             if (holdOwnsAutoEat) {
                 return;
             }
-            boolean wantEat = digging || highGlide;
-            String eatWhy = digging ? "正在下挖"
+            boolean wantEat = !autoEatSuppressed && (digging || highGlide);
+            String eatWhy = autoEatSuppressed ? "看门狗刚关闭卡住的 AutoEat，抑制重开"
+                : digging ? "正在下挖"
                 : (highGlide ? "滑翔中（平飞/巡航）"
                 : (rising ? "竖井起飞/上升中" : "既没下挖也没在滑翔"));
             // ★2.6.176：旧代码在“刚离开下挖/500 以上平飞”的那一拍就立刻关 AutoEat，
