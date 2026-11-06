@@ -6,6 +6,7 @@
     "accessors.IVec3d",
     "accessors.IPlayerMoveC2SPacket",
     "accessors.IClientWorld",
+    "accessors.IClientPlayerInteractionManagerAccess",
     "accessors.IPlayerInterectItemC2SPacket",
     "accessors.ISinglePoolElement",
     "accessors.NoiseConfigAccessor",

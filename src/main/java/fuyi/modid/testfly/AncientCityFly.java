@@ -18,7 +18,6 @@ import meteordevelopment.meteorclient.events.meteor.KeyEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.BoolSetting;
-import meteordevelopment.meteorclient.settings.DoubleSetting;
 import meteordevelopment.meteorclient.settings.EnumSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.ItemListSetting;
@@ -411,40 +410,6 @@ public class AncientCityFly extends Module {
         .description("男中音竖井 = Baritone 挖竖井；竖直下挖(发包挖掘) = PacketMine 发包破块；"
             + "竖直下挖(正常挖掘) = 旧稳定版 BlockBreaker 逐 tick 破块。两种竖直模式都只破脚下方块。")
         .defaultValue(DigDownMode.BARITONE)
-        .build()
-    );
-
-    /**
-     * SlimefunHelper PacketMine 的原参数口径：默认每 tick 1 个 STOP、挖掘阈值 0.7。
-     * 只影响「竖直下挖(发包挖掘)」；其余模式仍走各自原有的破块驱动。
-     */
-    private final SettingGroup sgPacketMine = settings.createGroup("下挖·发包挖掘");
-    private final Setting<Integer> packetMineMultiple = sgPacketMine.add(new IntSetting.Builder()
-        .name("每tick分包数量")
-        .description("每 tick 对脚下方块发送多少个 STOP_DESTROY_BLOCK。默认 1（PacketMine 原默认值）。")
-        .defaultValue(1).min(1).max(32).sliderRange(1, 10)
-        .visible(this::usesPacketMine)
-        .build()
-    );
-    private final Setting<Double> packetMineThreshold = sgPacketMine.add(new DoubleSetting.Builder()
-        .name("挖掘阈值")
-        .description("预测进度超过该值后才批量发送 STOP_DESTROY_BLOCK。默认 0.7；0 = 立即发送。")
-        .defaultValue(0.7D).range(0.0D, 1.0D).sliderRange(0.0D, 0.98D)
-        .visible(this::usesPacketMine)
-        .build()
-    );
-    private final Setting<Boolean> packetMineRealBreak = sgPacketMine.add(new BoolSetting.Builder()
-        .name("模拟真实破坏")
-        .description("预测进度超过 0.98 时调用原版 breakBlock，让本地方块状态立即结算。默认关闭，与 PacketMine 原默认一致。")
-        .defaultValue(false)
-        .visible(this::usesPacketMine)
-        .build()
-    );
-    private final Setting<Boolean> packetMineSwing = sgPacketMine.add(new BoolSetting.Builder()
-        .name("摆手")
-        .description("每个 STOP_DESTROY_BLOCK 前发送 HandSwingC2SPacket。默认关闭，与 PacketMine 原默认一致。")
-        .defaultValue(false)
-        .visible(this::usesPacketMine)
         .build()
     );
 
@@ -5000,19 +4965,14 @@ public class AncientCityFly extends Module {
         //   正常每 5 秒一行，那一段却**少了一拍**（22:41:07 → 22:41:17），说明确实发生过整拍 return。
         //   现在只调它去尝试换手，返回值不再拦挖掘：拿错工具只会慢（超时按实际手持物算，
         //   见 BlockBreaker.timeoutTicks），不会把进度打断。
-        holdBestToolFor(p, st);
+        if (PacketMine.GHOST_HAND_MINE) {
+            // 鬼手挖掘：开始破块前从背包选择对当前方块速度最高的工具。
+            holdBestToolFor(p, st);
+        }
         boolean dug;
         if (usesPacketMine()) {
             vertDigBreaker.reset();
-            dug = vertDigPacketMine.mine(
-                mc,
-                p,
-                below,
-                packetMineMultiple.get(),
-                packetMineThreshold.get(),
-                packetMineRealBreak.get(),
-                packetMineSwing.get()
-            );
+            dug = vertDigPacketMine.mine(mc, p, below);
         } else {
             // 旧稳定版路径：BlockBreaker 每 tick 推进原版破坏状态，不发送 PacketMine STOP。
             vertDigPacketMine.cancel(mc);

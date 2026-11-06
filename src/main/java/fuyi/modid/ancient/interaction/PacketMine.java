@@ -1,12 +1,12 @@
 package fuyi.modid.ancient.interaction;
 
 import fuyi.modid.ancient.asm.accessors.IClientWorld;
+import fuyi.modid.ancient.asm.accessors.IClientPlayerInteractionManagerAccess;
 import fuyi.modid.interaction.InteractionUtil;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.network.PendingUpdateManager;
-import net.minecraft.network.packet.c2s.play.HandSwingC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.util.Hand;
 import net.minecraft.util.math.BlockPos;
@@ -18,15 +18,15 @@ import net.minecraft.util.math.Vec3d;
  * SlimefunHelper {@code PacketMine} 发包挖掘核心的独立移植。
  *
  * <p>原模块由“原版左键先发 START，随后 PacketMine 每 tick 重复发 STOP”驱动。
- * 古城飞行是自动挖掘，没有原版左键这一步，所以本类在目标切换时自行补发
- * {@code START_DESTROY_BLOCK}，之后严格按原模块顺序执行：
+ * 古城飞行是自动挖掘，没有原版左键这一步，所以本类保留原版
+ * {@code updateBlockBreakingProgress} 状态机，再叠加 SlimefunHelper 的额外 STOP：
  *
  * <ol>
  *   <li>记录当前目标与朝向面；</li>
  *   <li>用方块破坏增量 × 已挖 tick 数估算进度；</li>
  *   <li>达到阈值后，每 tick 循环发送 {@code multiplePackets} 个
  *       {@code STOP_DESTROY_BLOCK}；</li>
- *   <li>可选的挥手、真实破坏和进度预测与原 PacketMine 一致。</li>
+ *   <li>固定采用 SlimefunHelper 实测抗反作弊参数，并按网络延迟估算服务端进度。</li>
  * </ol>
  *
  * <p>1.21.8 的 {@code ClientPlayerInteractionManager.sendSequencedPacket} 是 private，
@@ -35,10 +35,24 @@ import net.minecraft.util.math.Vec3d;
  * {@link PlayerActionC2SPacket}，没有自定义协议。
  */
 public final class PacketMine {
+    public static final boolean QUICK_MINE = true;
+    public static final boolean BYPASS_GRIM_BAD_PACKETS = true;
+    public static final double BREAK_THRESHOLD = 0.7D;
+    public static final boolean OPTIMIZE_ONE_BLOCK = true;
+    public static final boolean GHOST_HAND_MINE = true;
+    public static final boolean COOLDOWN_OVERRIDE = true;
+    public static final int COOLDOWN_OVERRIDE_VALUE = 4;
+    public static final int MULTIPLE_PACKETS = 2;
+
+    /** 除 ping 单程估算外，再给服务端 tick 排程留一拍余量。 */
+    private static final int SERVER_TICK_SAFETY = 1;
+    private static final int GRIM_BAD_PACKETS_Y = 9178;
+
     private BlockPos target;
     private Direction face;
     private int ticks;
     private boolean started;
+    private boolean bypassSent;
     private boolean unbreakable;
 
     /**
@@ -49,12 +63,11 @@ public final class PacketMine {
     public boolean mine(
         MinecraftClient client,
         ClientPlayerEntity player,
-        BlockPos pos,
-        int multiplePackets,
-        double mineThreshold,
-        boolean realBreak,
-        boolean swingHand
+        BlockPos pos
     ) {
+        if (!QUICK_MINE) {
+            return false;
+        }
         if (client == null || client.world == null || player == null || pos == null) {
             return true;
         }
@@ -73,39 +86,83 @@ public final class PacketMine {
         unbreakable = false;
 
         if (target == null || !target.equals(pos)) {
-            cancel(client);
+            /*
+             * SlimefunHelper same-block-optimize：切换目标时，对仍有剩余进度的
+             * 旧方块发送 STOP，让服务端继续结算旧目标，而不是直接 ABORT 丢弃进度。
+             */
+            if (OPTIMIZE_ONE_BLOCK
+                && started
+                && target != null
+                && face != null
+                && !client.world.getBlockState(target).isAir()) {
+                sendBreakPacket(client, target, face);
+                reset();
+            } else {
+                cancel(client);
+            }
             target = pos.toImmutable();
             face = InteractionUtil.faceTowardPlayer(player, target);
             ticks = 0;
+            bypassSent = false;
         }
 
         aimWithoutMovementPacket(player, target, face);
-        if (!started && !startMiningBlock(client, target, face)) {
+        if (client.interactionManager == null) {
             return false;
+        }
+
+        // 冷却覆写：保持原版挖掘状态机每 tick 都能推进。
+        if (COOLDOWN_OVERRIDE) {
+            ((IClientPlayerInteractionManagerAccess) client.interactionManager)
+                .setBlockBreakingCooldown(0);
+        }
+
+        /*
+         * 发包挖掘不能替代原版挖掘状态机。每 tick 仍调用
+         * updateBlockBreakingProgress，保证本地方块进度、pending update 和
+         * 服务端方块更新能正常收敛；额外的 STOP 只负责提前触发服务端阈值。
+         */
+        client.interactionManager.updateBlockBreakingProgress(target, face);
+        if (!started && client.interactionManager.isBreakingBlock()) {
+            started = true;
+            sendGrimBadPacketsBypass(client, player);
+        }
+
+        player.swingHand(Hand.MAIN_HAND);
+
+        if (client.world.getBlockState(target).isAir()) {
+            applyCooldownOverride(client);
+            reset();
+            return true;
         }
 
         ticks++;
-        float progress = getCurrentMiningProgress(client, player, state);
-        if (mineThreshold > 0.0D
-            && progress <= Math.min(0.98D, mineThreshold)) {
+        /*
+         * START 从客户端发出到服务端记账存在单程网络延迟。原 PacketMine 依赖原版
+         * attackBlock 已建立本地挖掘状态；自动下挖是手动补 START，如果直接用客户端
+         * tick 达到 0.7 就发 STOP，服务端可能还不到自己的 0.7 阈值。服务端插件一旦
+         * 在失败 STOP 后结束本次 mining 会话，后续 STOP 就不会再生效。
+         *
+         * 因此发包阈值按“服务端估算进度”判断：扣除 ping 单程 tick，再留一拍余量。
+         * ping 在 Minecraft 中是 RTT(ms)，一个 tick 为 50ms，单程约为 RTT/100ms。
+         */
+        int latencyTicks = serverLatencyTicks(client, player) + SERVER_TICK_SAFETY;
+        int serverElapsedTicks = Math.max(0, ticks - latencyTicks);
+        float serverProgress = getProgressAtTick(client, player, state, serverElapsedTicks);
+        if (serverProgress <= Math.min(0.98D, BREAK_THRESHOLD)) {
             return false;
         }
 
-        // 对应 SlimefunHelper PacketMine 的 simulate-real-break：
-        // 本地预测已经超过 0.98 时调用原版破坏路径，避免客户端世界滞后。
-        if (realBreak && progress > 0.98F && client.interactionManager != null) {
-            client.interactionManager.breakBlock(target);
-        }
-
-        int packets = Math.max(1, multiplePackets);
-        for (int i = 0; i < packets; i++) {
-            if (swingHand && client.getNetworkHandler() != null) {
-                client.getNetworkHandler().sendPacket(new HandSwingC2SPacket(Hand.MAIN_HAND));
-            }
+        for (int i = 0; i < MULTIPLE_PACKETS; i++) {
             sendBreakPacket(client, target, face);
         }
 
-        return client.world.getBlockState(pos).isAir();
+        if (client.world.getBlockState(target).isAir()) {
+            applyCooldownOverride(client);
+            reset();
+            return true;
+        }
+        return false;
     }
 
     /** 清空当前目标，不向服务器发送动作。 */
@@ -114,13 +171,23 @@ public final class PacketMine {
         face = null;
         ticks = 0;
         started = false;
+        bypassSent = false;
         unbreakable = false;
     }
 
     /** 结束当前目标；若 START 已经发出，则补一个 ABORT 清掉服务端破坏状态。 */
     public void cancel(MinecraftClient client) {
         if (started && target != null && face != null) {
-            sendAction(client, PlayerActionC2SPacket.Action.ABORT_DESTROY_BLOCK, target, face);
+            /*
+             * 目标由 attackBlock 建立，必须走原版 cancelBlockBreaking，
+             * 同时清理 ClientPlayerInteractionManager 的 currentBreakingPos /
+             * breakingBlock / currentBreakingProgress，不能只补一个 ABORT 网络包。
+             */
+            if (client != null && client.interactionManager != null) {
+                client.interactionManager.cancelBlockBreaking();
+            } else {
+                sendAction(client, PlayerActionC2SPacket.Action.ABORT_DESTROY_BLOCK, target, face);
+            }
         }
         reset();
     }
@@ -137,25 +204,59 @@ public final class PacketMine {
         return unbreakable;
     }
 
-    private boolean startMiningBlock(MinecraftClient client, BlockPos pos, Direction direction) {
-        started = sendAction(client, PlayerActionC2SPacket.Action.START_DESTROY_BLOCK, pos, direction);
-        return started;
-    }
-
     private void sendBreakPacket(MinecraftClient client, BlockPos pos, Direction direction) {
         sendAction(client, PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, pos, direction);
     }
 
-    private float getCurrentMiningProgress(
+    /**
+     * SlimefunHelper BYPASS_GRIM_BAD_PACKETS 的目标启动补偿：
+     * 在原版 START 建好当前目标后，再发送一次世界高度外的 START，使 Grim 的
+     * FastBreak 优势积分失效。与原实现一样，每个挖掘目标只发送一次。
+     */
+    private void sendGrimBadPacketsBypass(MinecraftClient client, ClientPlayerEntity player) {
+        if (!BYPASS_GRIM_BAD_PACKETS || bypassSent || target == null || player.isCreative()) {
+            return;
+        }
+        bypassSent = true;
+        BlockPos invalid = new BlockPos(player.getBlockX(), GRIM_BAD_PACKETS_Y, player.getBlockZ());
+        sendAction(client, PlayerActionC2SPacket.Action.START_DESTROY_BLOCK, invalid, Direction.DOWN);
+    }
+
+    private static void applyCooldownOverride(MinecraftClient client) {
+        if (COOLDOWN_OVERRIDE && client.interactionManager != null) {
+            ((IClientPlayerInteractionManagerAccess) client.interactionManager)
+                .setBlockBreakingCooldown(COOLDOWN_OVERRIDE_VALUE);
+        }
+    }
+
+    private float getProgressAtTick(
         MinecraftClient client,
         ClientPlayerEntity player,
-        BlockState state
+        BlockState state,
+        int tick
     ) {
+        if (tick <= 0) {
+            return 0.0F;
+        }
         float delta = state.calcBlockBreakingDelta(player, client.world, target);
         if (!(delta > 0.0F) || !Float.isFinite(delta)) {
             return 0.0F;
         }
-        return delta * ticks;
+        return delta * tick;
+    }
+
+    private static int serverLatencyTicks(
+        MinecraftClient client,
+        ClientPlayerEntity player
+    ) {
+        if (client.getNetworkHandler() == null) {
+            return SERVER_TICK_SAFETY;
+        }
+
+        var entry = client.getNetworkHandler().getPlayerListEntry(player.getUuid());
+        int pingMs = entry == null ? 0 : Math.max(0, entry.getLatency());
+        // RTT 的一半除以 50ms/tick；向上取整，宁可晚一点也不要提前 STOP。
+        return (pingMs + 99) / 100;
     }
 
     /**
