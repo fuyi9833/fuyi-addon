@@ -18,6 +18,12 @@ public final class AncientCitySearch {
     /** allChestPositions = 该城全部战利品箱（"全取"模式用）；appleChests = 掷骰判定含附魔金苹果的箱子。 */
     public record Result(BlockPos city, List<BlockPos> allChestPositions, Map<BlockPos, Integer> appleChests,
                          int checkedCandidates) {}
+    /** 同一份完整预测同时产出“全部战利品箱”和“苹果箱”，两个入口只在这里之后做筛选。 */
+    private record ChestPrediction(List<BlockPos> allLootChests, Map<BlockPos, Integer> appleChests) {
+        List<BlockPos> selected(boolean onlyApple) {
+            return onlyApple ? List.copyOf(appleChests.keySet()) : List.copyOf(allLootChests);
+        }
+    }
     private AncientCitySearch() {}
 
     /**
@@ -91,32 +97,10 @@ public final class AncientCitySearch {
             }
             dumpProbeTotals(true, t2 - t1);
             var inputs = session.inputs();
-            for (var chest : enumeration.chests()) {
-                if (chest.lootTable().isEmpty()) continue;      // 无 loot 表的装饰空箱
-                lootChests++;
-                // ★2.3.31：seed=0 的箱子**不猜**（原来 onlyApple=false 时直接放行、onlyApple=true 时静默丢弃，
-                //   两种都不该出现在这里的对照统计里）。
-                if (chest.lootSeed() == 0L) continue;
-                var table = AncientCityLootRoller.getTable(inputs.jar(), chest.lootTable());
-                if (table == null) continue;
-                // ★2.3.33（用户实测："判断附魔金一个没有，全城搜索有三个"）：把**每个候选种子变体**都掷一遍骰，
-                //   连"整箱物品摘要"一起交给探针 —— 开箱时用实际开出来的整箱物品逐一比对，哪个变体全中就是它。
-                long[] seeds = chest.seedsByVariant();
-                var preds = new LootPredictionProbe.VariantPrediction[seeds.length];
-                for (int v = 0; v < seeds.length; v++) {
-                    if (seeds[v] == 0L) continue;
-                    var rolled = AncientCityLootRoller.roll(table, seeds[v], inputs.base());
-                    int ap = 0;
-                    for (var st : rolled) if (st.isOf(AncientCityLootRoller.ENCHANTED_GOLDEN_APPLE)) ap += st.getCount();
-                    preds[v] = new LootPredictionProbe.VariantPrediction(seeds[v], ap,
-                        LootPredictionProbe.summarize(rolled));
-                }
-                //   目标筛选仍然只用 v0（= 当前生效的那条链，未改变行为）
-                int apples = preds[0] == null ? 0 : preds[0].apples();
-                LootPredictionProbe.record(chest.pos(), chest.lootTable(), preds);
-                if (apples > 0) appleChests++;
-                if (!onlyApple || apples > 0) keep.add(chest.pos());
-            }
+            ChestPrediction prediction = predictChests(enumeration.chests(), inputs);
+            lootChests = prediction.allLootChests().size();
+            appleChests = prediction.appleChests().size();
+            keep.addAll(prediction.selected(onlyApple));
         } catch (Exception ex) {
             System.out.println("[古城搜索] 预测附魔金苹果失败: " + ex);
         }
@@ -168,22 +152,58 @@ public final class AncientCitySearch {
                     if (!enumeration.validCity()) continue;
                     // First validated city is nearest by horizontal distance to its start chunk.
                     // Never skip a real city just because it contains zero enchanted apples.
-                    List<BlockPos> all = new ArrayList<>();
-                    Map<BlockPos, Integer> apples = new LinkedHashMap<>();
-                    for (var chest : enumeration.chests()) {
-                        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
-                        if (chest.lootTable().isEmpty()) continue;   // 无 loot 表的装饰空箱
-                        if (chest.lootSeed() == 0L) throw new IllegalStateException("箱子使用非确定性战利品种子: " + chest.pos());
-                        var table = AncientCityLootRoller.getTable(inputs.jar(), chest.lootTable());
-                        if (table == null) throw new IllegalStateException("无法可靠解析战利品表: " + chest.lootTable());
-                        all.add(chest.pos());
-                        int count = AncientCityLootRoller.countOf(table, chest.lootSeed(), inputs.base(), Items.ENCHANTED_GOLDEN_APPLE);
-                        if (count > 0) apples.put(chest.pos(), count);
-                    }
-                    return new Result(candidate, List.copyOf(all), Collections.unmodifiableMap(apples), progress.get());
+                    if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                    ChestPrediction prediction = predictChests(enumeration.chests(), inputs);
+                    return new Result(candidate, prediction.allLootChests(), prediction.appleChests(), progress.get());
                 }
             }
             return new Result(null, List.of(), Map.of(), progress.get());
         });
+    }
+
+    /**
+     * 两条搜索入口共用的唯一预测实现。
+     *
+     * <p>`onlyApple` 只在 {@link ChestPrediction#selected(boolean)} 里筛选，绝不能反过来影响
+     * LootTableSeed、变体计算或战利品掷骰；否则“只找附魔金苹果”和“全城搜索”会得到两套结果。
+     */
+    private static ChestPrediction predictChests(
+        List<AncientCityChestFinder.ChestEntry> chests,
+        AncientCityChestFinder.Inputs inputs
+    ) {
+        List<BlockPos> all = new ArrayList<>();
+        Map<BlockPos, Integer> apples = new LinkedHashMap<>();
+        for (var chest : chests) {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+            if (chest.lootTable().isEmpty()) continue;
+            if (chest.lootSeed() == 0L) {
+                System.out.println("[古城搜索] 跳过非确定性战利品种子: " + chest.pos());
+                continue;
+            }
+            var table = AncientCityLootRoller.getTable(inputs.jar(), chest.lootTable());
+            if (table == null) {
+                System.out.println("[古城搜索] 跳过无法解析的战利品表 " + chest.lootTable() + " @ " + chest.pos());
+                continue;
+            }
+
+            long[] seeds = chest.seedsByVariant();
+            var preds = new LootPredictionProbe.VariantPrediction[seeds.length];
+            for (int v = 0; v < seeds.length; v++) {
+                if (seeds[v] == 0L) continue;
+                var rolled = AncientCityLootRoller.roll(table, seeds[v], inputs.base());
+                int appleCount = 0;
+                for (var stack : rolled) {
+                    if (stack.isOf(Items.ENCHANTED_GOLDEN_APPLE)) appleCount += stack.getCount();
+                }
+                preds[v] = new LootPredictionProbe.VariantPrediction(
+                    seeds[v], appleCount, LootPredictionProbe.summarize(rolled));
+            }
+
+            int canonicalApples = preds.length == 0 || preds[0] == null ? 0 : preds[0].apples();
+            LootPredictionProbe.record(chest.pos(), chest.lootTable(), preds);
+            all.add(chest.pos());
+            if (canonicalApples > 0) apples.put(chest.pos(), canonicalApples);
+        }
+        return new ChestPrediction(List.copyOf(all), Collections.unmodifiableMap(apples));
     }
 }

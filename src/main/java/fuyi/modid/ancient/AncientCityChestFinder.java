@@ -226,7 +226,12 @@ public class AncientCityChestFinder {
                     long pop = rng.setPopulationSeed(seed, cp.getStartX(), cp.getStartZ());
                     rng.setDecoratorSeed(pop, var.index(), var.step());
                     for (RawChest c : entry.getValue()) {
-                        if (c.lootTable() == null) continue;
+                        /*
+                         * Vanilla 的结构战利品随机器按区块内的 LootableInventory 顺序取种子。
+                         * city_center_2 有一个固定放普通金苹果、没有 LootTable 的箱子，它一样会
+                         * 消耗一次 nextLong()。这里不能先按 lootTable 是否为空跳过：只要漏一次，
+                         * 同区块后面所有附魔金苹果箱的 LootTableSeed 都会整体错位。
+                         */
                         long s = rng.nextLong();
                         long[] arr = seeds.computeIfAbsent(c.pos(), k -> new long[VARIANTS.size()]);
                         arr[v] = s;

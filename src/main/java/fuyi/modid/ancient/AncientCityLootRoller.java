@@ -23,6 +23,7 @@ import net.minecraft.util.math.random.Random;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -246,20 +247,79 @@ public final class AncientCityLootRoller {
 
     // ======================= 掷骰 =======================
 
+    /** 普通箱子是 27 格。 */
+    private static final int CHEST_SLOTS = 27;
+
     /**
-     * 用给定 LootTableSeed 掷出该箱子的全部物品（等价 vanilla
-     * {@code LootTable.generateLoot(params, seed)}，忽略只影响槽位摆放的 shuffle）。
+     * 用给定 LootTableSeed 掷出该箱子**最终留在 27 格容器里的物品**。
+     *
+     * <p>不能只停在“LootPool 已生成”那一步：vanilla 随后还会拆分超量堆叠、随机选择槽位，
+     * 并在物品数超过 27 格时截断。被截断的附魔金苹果实际上不会出现在箱子里，因此之前的实现
+     * 会把这类箱子误报成苹果箱。
      */
     public static List<ItemStack> roll(Table table, long lootSeed, DynamicRegistryManager drm) {
-        List<ItemStack> out = new ArrayList<>();
-        if (table == null) return out;
+        List<ItemStack> generated = new ArrayList<>();
+        if (table == null) return generated;
         // ★vanilla：LootContext.Builder.random(seed) → Random.create(seed)（48 位 LCG），与这里同一实现
         Random r = Random.create(lootSeed);
         for (Pool p : table.pools()) {
             int rolls = p.rolls().nextInt(r) + MathHelper.floor(p.bonusRolls().nextFloat(r) * 0.0f /* luck=0 */);
-            for (int i = 0; i < rolls; i++) supplyOnce(p, r, drm, out);
+            for (int i = 0; i < rolls; i++) supplyOnce(p, r, drm, generated);
         }
-        return out;
+        return finishChestInventory(generated, r);
+    }
+
+    /**
+     * 对齐 vanilla {@code LootTable.supplyInventory} 的 27 格结算。
+     *
+     * <p>顺序必须是：先消费槽位洗牌的随机数，再拆分所有 count&gt;1 的堆叠，逐次随机拆分直到
+     * 27 格填满，最后再洗牌并截断。这里直接使用与箱子相同的 loot RNG，不能另开随机源。
+     */
+    private static List<ItemStack> finishChestInventory(List<ItemStack> generated, Random random) {
+        List<Integer> slots = new ArrayList<>(CHEST_SLOTS);
+        for (int i = 0; i < CHEST_SLOTS; i++) slots.add(i);
+        shuffle(slots, random);
+
+        List<ItemStack> waiting = new ArrayList<>();
+        List<ItemStack> result = new ArrayList<>();
+        for (ItemStack stack : generated) {
+            if (stack.isEmpty()) continue;
+            if (stack.getCount() > 1) waiting.add(stack);
+            else result.add(stack);
+        }
+
+        while (CHEST_SLOTS - result.size() - waiting.size() > 0 && !waiting.isEmpty()) {
+            ItemStack stack = waiting.remove(random.nextInt(waiting.size()));
+            ItemStack other = stack.split(MathHelper.nextInt(random, 1, stack.getCount() / 2));
+            placeOrContinue(stack, result, waiting, random);
+            placeOrContinue(other, result, waiting, random);
+        }
+
+        result.addAll(waiting);
+        shuffle(result, random);
+        return result.size() > CHEST_SLOTS
+            ? new ArrayList<>(result.subList(0, CHEST_SLOTS))
+            : result;
+    }
+
+    private static void placeOrContinue(
+        ItemStack stack,
+        List<ItemStack> result,
+        List<ItemStack> waiting,
+        Random random
+    ) {
+        if (stack.isEmpty()) return;
+        if (stack.getCount() > 1 && random.nextBoolean()) {
+            waiting.add(stack);
+        } else {
+            result.add(stack);
+        }
+    }
+
+    private static <T> void shuffle(List<T> list, Random random) {
+        for (int i = list.size(); i > 1; i--) {
+            Collections.swap(list, i - 1, random.nextInt(i));
+        }
     }
 
     /** 该箱子是否掷出了指定物品。 */
@@ -308,7 +368,8 @@ public final class AncientCityLootRoller {
     private static ItemStack apply(Fn f, ItemStack stack, Random r, DynamicRegistryManager drm) {
         if (f instanceof SetCount sc) {
             int base = sc.add() ? stack.getCount() : 0;
-            stack.setCount(MathHelper.clamp(base + sc.count().nextInt(r), 0, stack.getMaxCount()));
+            // vanilla 在 LootFunction 阶段允许先形成超过 maxCount 的数量，随后由 27 格结算拆分。
+            stack.setCount(base + sc.count().nextInt(r));
             return stack;
         }
         if (f instanceof SetDamage sd) {
