@@ -556,7 +556,7 @@ public class ChestTest extends Module {
      * 取 1.5 是有依据的——航段走廊本身要求"侧向离任何方块 ≥2 格"，所以整条预规划线两侧各有 2 格余量，
      * 实际起点横向偏 ≤1.5 格仍落在被验证过的净空里；再大就必须用当前位置重算。
      */
-    private static final double PRE_REUSE_DRIFT = 1.5;
+    private static final double PRE_REUSE_DRIFT = 0.2;
     /** 本段"贴墙磨"检测：连续多少 tick 没能更接近当前拐点 + 本段到拐点的最近距离。 */
     private int segNoProgress = 0;
     private double segBestDist = Double.MAX_VALUE;
@@ -3241,9 +3241,9 @@ public class ChestTest extends Module {
     /**
      * 复用预规划队列里“当前这一箱”那条航段。
      *
-     * <p>★2.6.260：起点漂移只用来说明“旧路径是否值得尝试”，不再直接放行。
-     * 即使只漂 1 格，也必须从当前身体位置到首个保留拐点建立一条经 bodyClear()
-     * 验证的横平竖直连接；连接不通就丢弃旧规划，用当前位置现算。
+     * <p>★2.6.262：预规划只允许在原起点上复用。箱上悬停稳定后，真实起点会比旧预规划
+     * 高约 1 格；旧实现在 1.5 格容差内仍复用，再自行插连接点，实际形成了上下闭环。
+     * 只要离开预规划起点格，就放弃旧路径并按当前高度重新规划。
      */
     private boolean adoptPrePlan() {
         if (chest == null) return false;
@@ -3280,27 +3280,9 @@ public class ChestTest extends Module {
         int driftX = hit.start == null ? 0 : now.x() - hit.start.x();
         int driftY = hit.start == null ? 0 : now.y() - hit.start.y();
         int driftZ = hit.start == null ? 0 : now.z() - hit.start.z();
-        List<Vec3d> candidate = new ArrayList<>(hit.waypoints);
-        waypoints = candidate;
+        waypoints = new ArrayList<>(hit.waypoints);
         wpIdx = 0;
         skipPassedWaypoints();
-        Vec3d firstRetained = waypoints.get(wpIdx);
-        List<Vec3d> connector = orthogonalConnectorTo(firstRetained);
-        if (connector == null) {
-            waypoints = null;
-            wpIdx = 0;
-            preQueue.remove(hit);
-            System.out.println(String.format(logTag
-                + " [预规划复用] 放弃：起点漂移 (dx=%d,dy=%d,dz=%d, %.2f 格)，"
-                + "当前位置无法以横平竖直连接首个保留拐点 %s → 用当前位置现算",
-                driftX, driftY, driftZ, drift, fmtCell(new GridPathPlanner.Cell(
-                    MathHelper.floor(firstRetained.x), MathHelper.floor(firstRetained.y),
-                    MathHelper.floor(firstRetained.z)))));
-            return false;
-        }
-        if (!connector.isEmpty()) {
-            waypoints.addAll(wpIdx, connector);
-        }
         hoverGoal = hit.hover;
         plannerCorridor = hit.corridor;
         plannerWaiver = hit.waiver;
@@ -3308,56 +3290,12 @@ public class ChestTest extends Module {
         preQueue.remove(hit);
         System.out.println(String.format(logTag
             + " [预规划复用] 通过：起点漂移 (dx=%d,dy=%d,dz=%d, %.2f 格)，"
-            + "首个保留拐点 wpIdx=%d，连接段 %d，总拐点 %d，队列就绪 %d/%d → 直接起飞",
-            driftX, driftY, driftZ, drift, wpIdx, connector.size(), waypoints.size(),
+            + "首个保留拐点 wpIdx=%d，总拐点 %d，队列就绪 %d/%d → 直接起飞",
+            driftX, driftY, driftZ, drift, wpIdx, waypoints.size(),
             preQueueReadyCount(), PRE_QUEUE_MAX));
         beginTakeoff("复用预规划路径");
         fillPreQueue();      // 立刻补上再后面的航段
         return true;
-    }
-
-    /**
-     * 从玩家当前头格到目标航点，试六种轴序建立横平竖直连接。
-     * 返回 null = 六种轴序都没有满足身体碰撞检查；空列表 = 已经在同一格。
-     */
-    private List<Vec3d> orthogonalConnectorTo(Vec3d target) {
-        ClientPlayerEntity p = mc.player;
-        if (p == null || mc.world == null || target == null) return null;
-        int[] start = { p.getBlockX(), MathHelper.floor(headY()), p.getBlockZ() };
-        int[] dest = { MathHelper.floor(target.x), MathHelper.floor(target.y), MathHelper.floor(target.z) };
-        if (start[0] == dest[0] && start[1] == dest[1] && start[2] == dest[2]) {
-            return new ArrayList<>();
-        }
-        int[][] orders = { {0, 1, 2}, {0, 2, 1}, {2, 0, 1}, {2, 1, 0}, {1, 0, 2}, {1, 2, 0} };
-        for (int[] order : orders) {
-            int[] cur = start.clone();
-            List<Vec3d> points = new ArrayList<>();
-            boolean ok = true;
-            for (int axis : order) {
-                if (cur[axis] == dest[axis]) continue;
-                int[] next = cur.clone();
-                next[axis] = dest[axis];
-                if (!bodyClear(cur[0], cur[1], cur[2], next[0], next[1], next[2])) {
-                    ok = false;
-                    break;
-                }
-                points.add(new Vec3d(next[0] + 0.5, next[1] + 0.5, next[2] + 0.5));
-                cur = next;
-            }
-            if (ok && cur[0] == dest[0] && cur[1] == dest[1] && cur[2] == dest[2]) {
-                // 终点本身仍由原航点承担，这里只返回中间轴拐点，避免插入重复航点。
-                if (!points.isEmpty()) {
-                    Vec3d last = points.get(points.size() - 1);
-                    if (MathHelper.floor(last.x) == dest[0]
-                            && MathHelper.floor(last.y) == dest[1]
-                            && MathHelper.floor(last.z) == dest[2]) {
-                        points.remove(points.size() - 1);
-                    }
-                }
-                return points;
-            }
-        }
-        return null;
     }
 
     // ================= 环节三：A* 规划 =================
@@ -4958,12 +4896,15 @@ public class ChestTest extends Module {
                 return;
             }
             skipPassedWaypoints();
-            // 起飞期间人会先上升再释放跳跃键；第二次裁剪可能已把 wpIdx 推到
-            // “当前位置到目标 blocked”的航点。这里必须在进入 FLY 前重新建立连接，
-            // 不能只因为裁剪循环停止了就直接朝 blocked 航点飞。
+            // 起飞期间人会先上升再释放跳跃键；第二次裁剪后只做只读连接验证。
+            // 验证失败就重新规划，绝不再向现成路径里插入横平竖直中间航点：
+            // 那个连接器曾在箱上稳定悬停后把“向上起飞”串成上下闭环。
             Vec3d firstTarget = waypoints.get(Math.min(wpIdx, waypoints.size() - 1));
-            List<Vec3d> takeoffConnector = orthogonalConnectorTo(firstTarget);
-            if (takeoffConnector == null) {
+            boolean directConnectionClear = bodyClear(
+                mc.player.getBlockX(), MathHelper.floor(headY()), mc.player.getBlockZ(),
+                MathHelper.floor(firstTarget.x), MathHelper.floor(firstTarget.y),
+                MathHelper.floor(firstTarget.z));
+            if (!directConnectionClear) {
                 System.out.println(String.format(logTag
                     + " [起飞交接] 拒绝使用预规划：wpIdx=%d/%d（%s）从当前身体位置连接不通"
                     + " → 放弃旧路径，保持滑翔并从当前位置重规划",
@@ -4973,11 +4914,6 @@ public class ChestTest extends Module {
                 releaseDropState();
                 phase = Phase.PLAN;
                 return;
-            }
-            if (!takeoffConnector.isEmpty()) {
-                waypoints.addAll(wpIdx, takeoffConnector);
-                System.out.println(logTag + " [起飞交接] 当前身体到 wp " + (wpIdx + 1)
-                    + " 补充 " + takeoffConnector.size() + " 段横平竖直中间拐点后再进入 FLY");
             }
             phase = Phase.FLY;
             System.out.println(logTag + " 已滑翔，开始沿规划路径飞行（拐点 " + (waypoints == null ? 0 : waypoints.size()) + " 个）");
