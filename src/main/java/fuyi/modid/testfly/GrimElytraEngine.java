@@ -291,6 +291,8 @@ public class GrimElytraEngine {
             lastSetbackDy = dy;
             lastSetbackDz = dz;
             lastSetbackDist = dist;
+            // 服务端位置是唯一可信起点；旧的客户端速度/位置预测链立即作废。
+            law.acceptServerPositionCorrection();
             // 小校正很频繁（保活/微调），只在"大校正或前几次"时打日志，避免刷屏；
             // ★2.6.35 12-C：静止段取证期间（fullCorrectionLog）放开门槛 → 位置包全量打印（看横移分量）
             if (fullCorrectionLog || dist > 0.5 || setbackCount <= 5 || setbackCount % 20 == 0) {
@@ -306,19 +308,17 @@ public class GrimElytraEngine {
             lastVelocityCorrectionX = vel.getVelocityX();
             lastVelocityCorrectionZ = vel.getVelocityZ();
             lastVelocityCorrectionAge = mc.player == null ? -1 : mc.player.age;
+            law.acceptServerVelocity(new Vec3d(vel.getVelocityX(), vel.getVelocityY(), vel.getVelocityZ()));
             // ★2.6.35 12-C：静止段取证期间放开门槛全量打印（"每 20 条才露 1 条"查不了源头）
             if (fullCorrectionLog || velocityCorrectionCount <= 5 || velocityCorrectionCount % 20 == 0) {
                 System.out.println(String.format(
                     "[纠偏] 速度校正 #%d v=(%.3f,%.3f,%.3f) 滑翔=%b dirFly=%b 位置=(%.1f,%.1f,%.1f)%s",
                     velocityCorrectionCount, vel.getVelocityX(), vel.getVelocityY(), vel.getVelocityZ(),
                     mc.player.isGliding(), dirFly, mc.player.getX(), mc.player.getY(), mc.player.getZ(),
-                    suppressVelocityCorrections ? " ★静止段已吞包(12-A)" : ""));
+                    suppressVelocityCorrections ? " ★服务端权威速度（不再吞包）" : ""));
             }
-            // ★2.6.35 12-A（用户裁定"12-B不改，其他改了"）：静止段/掉落段吞掉**自身**的速度校正 ——
-            //   上面的计数、记账、日志都在 cancel 之前完成，全部不受影响；位置包永不取消。
-            if (suppressVelocityCorrections) {
-                event.cancel();
-            }
+            // ★2.6.264：服务器始终是权威。位置/速度校正不再取消或隐藏，
+            // 控制律下一拍从服务端确认值重新收敛。
         }
     }
 
