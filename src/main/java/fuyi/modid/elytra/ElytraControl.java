@@ -23,6 +23,7 @@ import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.s2c.play.EntityVelocityUpdateS2CPacket;
 import net.minecraft.network.packet.s2c.play.PlayerPositionLookS2CPacket;
 import net.minecraft.network.packet.s2c.play.PositionFlag;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
@@ -111,8 +112,10 @@ public class ElytraControl extends Module {
     /** 路线层交给统一鞘翅控制的唯一飞行意图。 */
     private record RouteCommand(
         Vec3d motion,
+        Vec3d lookMotion,
         double speed,
         boolean hover,
+        boolean transition,
         boolean suppressFirework,
         boolean altitudeAssist,
         double altitudeTargetY,
@@ -131,6 +134,16 @@ public class ElytraControl extends Module {
 
     private RouteCommand activeRouteCommand;
     private RouteResult lastRouteResult;
+    private Vec3d routeLastDirection = Vec3d.ZERO;
+    private Vec3d routeHandoffDirection;
+    private float routeHandoffYaw;
+    private float routeHandoffPitch;
+    private int routeHandoffTicks;
+    private boolean routeHandoffLogged;
+    private static final double ROUTE_TURN_THRESHOLD_DEG = 35.0;
+    private static final float ROUTE_MAX_YAW_STEP = 20.0f;
+    private static final float ROUTE_MAX_PITCH_STEP = 15.0f;
+    private static final int ROUTE_HANDOFF_MAX_TICKS = 16;
 
     private final SettingGroup sg = settings.getDefaultGroup();
     private final SettingGroup sgFirework = settings.createGroup("烟花");
@@ -746,20 +759,83 @@ public class ElytraControl extends Module {
         String caller,
         double waypointDistance
     ) {
-        double radYaw = Math.toRadians(yaw);
-        double radPitch = Math.toRadians(pitch);
-        double cosPitch = Math.cos(radPitch);
-        Vec3d motion = hover
+        Vec3d targetDirection = hover || speed <= 1.0E-6
             ? Vec3d.ZERO
-            : new Vec3d(
-                -Math.sin(radYaw) * cosPitch,
-                -Math.sin(radPitch),
-                Math.cos(radYaw) * cosPitch
-            );
+            : rotationVector(yaw, pitch);
+        Vec3d commandMotion = targetDirection;
+        Vec3d commandLook = Vec3d.ZERO;
+        boolean commandHover = hover;
+        boolean transition = false;
+
+        if (targetDirection.lengthSquared() < 1.0E-8) {
+            routeHandoffTicks = 0;
+            routeHandoffDirection = null;
+            routeLastDirection = Vec3d.ZERO;
+        } else {
+            float targetYaw = rotationToYaw(targetDirection);
+            float targetPitch = rotationToPitch(targetDirection);
+            double turn = routeLastDirection.lengthSquared() < 1.0E-8
+                ? 180.0
+                : angleDegrees(routeLastDirection, targetDirection);
+
+            if (routeHandoffTicks > 0) {
+                transition = true;
+            } else if (turn > ROUTE_TURN_THRESHOLD_DEG) {
+                routeHandoffDirection = routeLastDirection.lengthSquared() < 1.0E-8
+                    ? (mc.player == null
+                        ? rotationVector(0.0f, 0.0f)
+                        : mc.player.getRotationVector().normalize())
+                    : routeLastDirection;
+                routeHandoffYaw = rotationToYaw(routeHandoffDirection);
+                routeHandoffPitch = rotationToPitch(routeHandoffDirection);
+                routeHandoffTicks = ROUTE_HANDOFF_MAX_TICKS;
+                transition = true;
+                if (!routeHandoffLogged) {
+                    routeHandoffLogged = true;
+                    System.out.println(String.format(
+                        "[鞘翅控制] 路线姿态交接：from=(%.1f,%.1f) to=(%.1f,%.1f) "
+                            + "转向=%.1f caller=%s",
+                        routeHandoffYaw, routeHandoffPitch, targetYaw, targetPitch,
+                        turn, caller
+                    ));
+                }
+            }
+
+            if (transition) {
+                commandHover = true;
+                commandMotion = Vec3d.ZERO;
+                float yawDelta = MathHelper.wrapDegrees(targetYaw - routeHandoffYaw);
+                routeHandoffYaw = MathHelper.wrapDegrees(routeHandoffYaw + MathHelper.clamp(
+                    yawDelta, -ROUTE_MAX_YAW_STEP, ROUTE_MAX_YAW_STEP
+                ));
+                float pitchDelta = targetPitch - routeHandoffPitch;
+                routeHandoffPitch += MathHelper.clamp(
+                    pitchDelta, -ROUTE_MAX_PITCH_STEP, ROUTE_MAX_PITCH_STEP
+                );
+                routeHandoffDirection = rotationVector(routeHandoffYaw, routeHandoffPitch);
+                commandLook = routeHandoffDirection;
+                routeHandoffTicks--;
+
+                if (angleDegrees(routeHandoffDirection, targetDirection) <= 0.1
+                    || routeHandoffTicks <= 0) {
+                    routeHandoffDirection = targetDirection;
+                    routeHandoffYaw = targetYaw;
+                    routeHandoffPitch = targetPitch;
+                    routeHandoffTicks = 0;
+                    routeLastDirection = targetDirection;
+                }
+            } else {
+                routeLastDirection = targetDirection;
+                routeHandoffLogged = false;
+            }
+        }
+
         activeRouteCommand = new RouteCommand(
-            motion,
-            Math.max(0.0, speed),
-            hover,
+            commandMotion,
+            commandLook,
+            transition ? 0.0 : Math.max(0.0, speed),
+            commandHover,
+            transition,
             suppressFirework,
             altitudeAssist,
             altitudeTargetY,
@@ -772,9 +848,16 @@ public class ElytraControl extends Module {
         } finally {
             activeRouteCommand = null;
         }
-        return lastRouteResult == null
-            ? new RouteResult(motion, Vec3d.ZERO, hover, false, false)
-            : lastRouteResult;
+        if (lastRouteResult == null) {
+            return new RouteResult(targetDirection, Vec3d.ZERO, commandHover, false, false);
+        }
+        return new RouteResult(
+            targetDirection,
+            lastRouteResult.injected(),
+            lastRouteResult.hovering(),
+            lastRouteResult.cancelled(),
+            lastRouteResult.fireworkLaunched()
+        );
     }
 
     /** 路线模式的位置校正：丢弃旧平滑速度链。 */
@@ -813,7 +896,45 @@ public class ElytraControl extends Module {
         }
         restoreRouteRotation();
         restoreNoGravity();
+        activeRouteCommand = null;
+        lastRouteResult = null;
+        routeLastDirection = Vec3d.ZERO;
+        routeHandoffDirection = null;
+        routeHandoffTicks = 0;
+        routeHandoffLogged = false;
         resetState();
+    }
+
+    private static Vec3d rotationVector(float yaw, float pitch) {
+        double radYaw = Math.toRadians(yaw);
+        double radPitch = Math.toRadians(pitch);
+        double cosPitch = Math.cos(radPitch);
+        return new Vec3d(
+            -Math.sin(radYaw) * cosPitch,
+            -Math.sin(radPitch),
+            Math.cos(radYaw) * cosPitch
+        );
+    }
+
+    private static float rotationToPitch(Vec3d direction) {
+        double horizontal = Math.sqrt(
+            direction.x * direction.x + direction.z * direction.z
+        );
+        return (float) -Math.toDegrees(Math.atan2(direction.y, horizontal));
+    }
+
+    private static float rotationToYaw(Vec3d direction) {
+        return (float) Math.toDegrees(Math.atan2(-direction.x, direction.z));
+    }
+
+    private static double angleDegrees(Vec3d a, Vec3d b) {
+        double lengthA = a.length();
+        double lengthB = b.length();
+        if (lengthA < 1.0E-8 || lengthB < 1.0E-8) {
+            return 0.0;
+        }
+        double dot = MathHelper.clamp(a.dotProduct(b) / (lengthA * lengthB), -1.0, 1.0);
+        return Math.toDegrees(Math.acos(dot));
     }
 
     // ==================================================================
@@ -885,7 +1006,9 @@ public class ElytraControl extends Module {
         Vec3d controlMotion;
         double amount;
         if (route != null) {
-            input = route.motion();
+            input = route.lookMotion().lengthSquared() > 1.0E-8
+                ? route.lookMotion()
+                : route.motion();
             controlMotion = route.motion();
             amount = route.speed();
         } else {
@@ -1000,6 +1123,10 @@ public class ElytraControl extends Module {
             float aimYaw = player.getYaw();
             if (realVector.lengthSquared() > 1.0E-6) {
                 Vec3d n = realVector.normalize();
+                aimPitch = ElytraPhysics.rotationToPitch(n);
+                aimYaw = ElytraPhysics.rotationToYaw(n);
+            } else if (route != null && route.lookMotion().lengthSquared() > 1.0E-8) {
+                Vec3d n = route.lookMotion().normalize();
                 aimPitch = ElytraPhysics.rotationToPitch(n);
                 aimYaw = ElytraPhysics.rotationToYaw(n);
             }
