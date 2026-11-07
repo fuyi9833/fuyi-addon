@@ -2,6 +2,7 @@ package fuyi.modid.ancient.asm.mixin;
 
 import fuyi.modid.ancient.fly.events.ElytraUpdateEvent;
 import fuyi.modid.ancient.fly.events.TravelEvent;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import meteordevelopment.meteorclient.MeteorClient;
@@ -33,28 +34,17 @@ public class FlyMixinLivingEntity {
     }
 
     /**
-     * travelGliding 的最终 setVelocity（Minecraft 1.21.8 bytecode ordinal 6）。
+     * 直接修饰私有 calcGlidingVelocity 的返回值。
      *
-     * <p>此时原版已经用本拍真实朝向、服务端上一拍继承速度和服务端重力算出 v3。
-     * 控制律只能在这里提交服务端允许盒内的候选；在 travel HEAD 改速度会让客户端
-     * 与服务端的 v1 分叉。
+     * <p>setVelocity 调用不在 travel 本体，而在私有 travelGliding 内；按 travel 的
+     * ordinal 找它会扫描 0 个目标并使类转换失败。这里拿到的是确定的服务端 v3，
+     * 且不会依赖其他模组是否改写 travelGliding 的调用点。
      */
-    @WrapOperation(
-        method = "travel",
-        at = @At(
-            value = "INVOKE",
-            target = "Lnet/minecraft/entity/LivingEntity;setVelocity(Lnet/minecraft/util/math/Vec3d;)V",
-            ordinal = 6
-        )
-    )
-    private void wrapElytraFinalVelocity(
-        LivingEntity instance,
-        Vec3d simulatedVelocity,
-        Operation<Vec3d> original
-    ) {
+    @ModifyReturnValue(method = "calcGlidingVelocity", at = @At("RETURN"))
+    private Vec3d wrapElytraSimulatedVelocity(Vec3d simulatedVelocity) {
+        LivingEntity instance = (LivingEntity) (Object) this;
         if (instance != mc.player) {
-            original.call(instance, simulatedVelocity);
-            return;
+            return simulatedVelocity;
         }
 
         TravelEvent event = new TravelEvent((PlayerEntity) instance, TravelEvent.Phase.FINAL);
@@ -62,6 +52,6 @@ public class FlyMixinLivingEntity {
         MeteorClient.EVENT_BUS.post(event);
 
         Vec3d replacement = event.replacementVelocity();
-        original.call(instance, replacement == null ? simulatedVelocity : replacement);
+        return replacement == null ? simulatedVelocity : replacement;
     }
 }
