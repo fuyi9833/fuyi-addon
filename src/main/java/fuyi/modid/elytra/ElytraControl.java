@@ -108,6 +108,30 @@ public class ElytraControl extends Module {
         }
     }
 
+    /** 路线层交给统一鞘翅控制的唯一飞行意图。 */
+    private record RouteCommand(
+        Vec3d motion,
+        double speed,
+        boolean hover,
+        boolean suppressFirework,
+        boolean altitudeAssist,
+        double altitudeTargetY,
+        String caller,
+        double waypointDistance
+    ) {}
+
+    /** 单 tick 执行结果，仅用于开箱/古城的遥测，不参与飞行决策。 */
+    public record RouteResult(
+        Vec3d request,
+        Vec3d injected,
+        boolean hovering,
+        boolean cancelled,
+        boolean fireworkLaunched
+    ) {}
+
+    private RouteCommand activeRouteCommand;
+    private RouteResult lastRouteResult;
+
     private final SettingGroup sg = settings.getDefaultGroup();
     private final SettingGroup sgFirework = settings.createGroup("烟花");
     private final SettingGroup sgTakeoff = settings.createGroup("起飞");
@@ -706,15 +730,103 @@ public class ElytraControl extends Module {
         lastCorrAge = -1;
     }
 
+    /**
+     * 路线层唯一入口。古城/开箱只提交方向、速度和任务状态，
+     * 真正的速度、无重力、烟花、静默转头和悬停全部走本类 {@link #onTravel}。
+     */
+    public RouteResult driveRouteTravel(
+        TravelEvent event,
+        float yaw,
+        float pitch,
+        double speed,
+        boolean hover,
+        boolean suppressFirework,
+        boolean altitudeAssist,
+        double altitudeTargetY,
+        String caller,
+        double waypointDistance
+    ) {
+        double radYaw = Math.toRadians(yaw);
+        double radPitch = Math.toRadians(pitch);
+        double cosPitch = Math.cos(radPitch);
+        Vec3d motion = hover
+            ? Vec3d.ZERO
+            : new Vec3d(
+                -Math.sin(radYaw) * cosPitch,
+                -Math.sin(radPitch),
+                Math.cos(radYaw) * cosPitch
+            );
+        activeRouteCommand = new RouteCommand(
+            motion,
+            Math.max(0.0, speed),
+            hover,
+            suppressFirework,
+            altitudeAssist,
+            altitudeTargetY,
+            caller == null ? "route" : caller,
+            waypointDistance
+        );
+        lastRouteResult = null;
+        try {
+            onTravel(event);
+        } finally {
+            activeRouteCommand = null;
+        }
+        return lastRouteResult == null
+            ? new RouteResult(motion, Vec3d.ZERO, hover, false, false)
+            : lastRouteResult;
+    }
+
+    /** 路线模式的位置校正：丢弃旧平滑速度链。 */
+    public void acceptRoutePositionCorrection() {
+        lastVelocity = null;
+        hoverAnchor = null;
+        if (!isActive()) {
+            posCorrCount++;
+        }
+    }
+
+    /** 路线模式的速度校正：下一拍从服务端权威速度继续。 */
+    public void acceptRouteVelocity(Vec3d velocity) {
+        lastVelocity = velocity;
+        if (!isActive()) {
+            velCorrCount++;
+        }
+    }
+
+    /** 移动包发出后还原路线模式下的静默转头。 */
+    public void restoreRouteRotation() {
+        if (rotationSnapped && mc.player != null) {
+            mc.player.setYaw(snapOrigYaw);
+            mc.player.setPitch(snapOrigPitch);
+            rotationSnapped = false;
+        }
+    }
+
+    public void restoreRouteNoGravity() {
+        restoreNoGravity();
+    }
+
+    public void resetRouteDriveState() {
+        if (isActive()) {
+            return;
+        }
+        restoreRouteRotation();
+        restoreNoGravity();
+        resetState();
+    }
+
     // ==================================================================
     // 主控制律：原版 travel 之前注入速度 / 之后还原 noGravity
     // ==================================================================
 
     @EventHandler
     private void onTravel(TravelEvent event) {
+        RouteCommand route = activeRouteCommand;
         // ★2.3.31：关闭后的"压住"阶段由 releaseBridge 转发进来 —— 此时 isActive() 已是 false，
         //   但这条律必须继续跑（否则关掉那一刻就直接撒手，用户要的是"等烟花烧完再静止解除"）。
-        if (!isActive() && !releasePending) {
+        if (!isActive() && !releasePending && route == null) {
+            lastRouteResult = null;
             return;
         }
 
@@ -726,6 +838,7 @@ public class ElytraControl extends Module {
 
         ClientPlayerEntity player = mc.player;
         if (player == null || mc.world == null) {
+            lastRouteResult = null;
             return;
         }
 
@@ -747,6 +860,7 @@ public class ElytraControl extends Module {
             lastVelocity = null;
             hovering = false;
             hoverAnchor = null;
+            lastRouteResult = new RouteResult(Vec3d.ZERO, Vec3d.ZERO, false, false, false);
             if (wasGliding) {
                 log("滑翔结束 → 停止接管（位置=(%.2f,%.2f,%.2f) onGround=%b）",
                     player.getX(), player.getY(), player.getZ(), player.isOnGround());
@@ -767,32 +881,40 @@ public class ElytraControl extends Module {
         loggedNotGliding = false;
 
         // ---------- 1. 请求向量 ----------
-        Vec3d input = ElytraPhysics.readInput(mc.options);
+        Vec3d input;
         Vec3d controlMotion;
-        if (flightMode.get() == FlightMode.CONTROL) {
-            // 平飞的来源：只按 WASD 时这里就是一条纯水平向量。
-            controlMotion = ElytraPhysics.movementInputToVelocity(input, 1.0F, player.getYaw());
-            if (input.horizontalLengthSquared() > 0.0) {
-                if (input.y > 0.0) {
-                    controlMotion = ElytraPhysics.applyAngle(controlMotion, pullupAngle.get(), true);
-                } else if (input.y < 0.0) {
-                    controlMotion = ElytraPhysics.applyAngle(controlMotion, downwardAngle.get(), false);
-                }
-            }
+        double amount;
+        if (route != null) {
+            input = route.motion();
+            controlMotion = route.motion();
+            amount = route.speed();
         } else {
-            // 视角控制：脸朝哪飞哪；跳跃/潜行在 Y 上叠加。没有任何输入时长度为 0 → 悬停。
-            controlMotion = input.lengthSquared() > 1.0E-6
-                ? player.getRotationVector().add(0.0, input.y, 0.0)
-                : Vec3d.ZERO;
+            input = ElytraPhysics.readInput(mc.options);
+            if (flightMode.get() == FlightMode.CONTROL) {
+                // 平飞的来源：只按 WASD 时这里就是一条纯水平向量。
+                controlMotion = ElytraPhysics.movementInputToVelocity(input, 1.0F, player.getYaw());
+                if (input.horizontalLengthSquared() > 0.0) {
+                    if (input.y > 0.0) {
+                        controlMotion = ElytraPhysics.applyAngle(controlMotion, pullupAngle.get(), true);
+                    } else if (input.y < 0.0) {
+                        controlMotion = ElytraPhysics.applyAngle(controlMotion, downwardAngle.get(), false);
+                    }
+                }
+            } else {
+                // 视角控制：脸朝哪飞哪；跳跃/潜行在 Y 上叠加。没有任何输入时长度为 0 → 悬停。
+                controlMotion = input.lengthSquared() > 1.0E-6
+                    ? player.getRotationVector().add(0.0, input.y, 0.0)
+                    : Vec3d.ZERO;
+            }
+            amount = motionAmount.get();
         }
 
-        if (controlMotion.lengthSquared() < 1.0E-6 && autoFly.get()) {
+        if (route == null && controlMotion.lengthSquared() < 1.0E-6 && autoFly.get()) {
             controlMotion = player.getRotationVector();
         }
 
         // ---------- 2. 归一化 + 量程（速度大小恒定，与按几个键无关） ----------
         Vec3d wayVector = controlMotion.normalize();
-        double amount = motionAmount.get();
         Vec3d realVector = wayVector.multiply(amount);
 
         // ---------- 3. 起步平滑 ----------
@@ -811,7 +933,9 @@ public class ElytraControl extends Module {
         //   "在已经消耗的烟花时间内保持静止"。
         hovering = releasePending
             ? !player.isOnGround()
-            : (autoHover.get() && !player.isOnGround() && realVector.lengthSquared() < 1.0E-4);
+            : ((route != null && route.hover()) || autoHover.get())
+                && !player.isOnGround()
+                && realVector.lengthSquared() < 1.0E-4;
         if (hovering) {
             realVector = Vec3d.ZERO;
             // ★2.1.6（照抄 SFH `EntityMovementStatus.restorePos()` 的语义）：
@@ -860,11 +984,15 @@ public class ElytraControl extends Module {
         // SFH 会把 packetMotion 重新打开（火箭推进期间也补注入，用来加力）。
         boolean fireworkMode = autoFirework.get();
         boolean shouldControl = true;
+        int fireworkTickBefore = lastFireworkTick;
         // ★2.1.15：悬停**不再**排除在放烟花之外（用户要求）。SFH 悬停分支写的是 shouldCheckRocket=false，
         //   但"烟花推力由注入每 tick 覆盖"这条机制在悬停时同样成立（而且悬停注入的就是 0），
         //   所以悬停补烟花不会破坏纹丝不动。要退回 SFH 原样就把「悬停时放烟花」关掉。
         // ★2.3.31：压住阶段**不再发新烟花**（用户关掉功能后不该再消耗烟花；正在烧的那枚自己烧完即可）。
-        if (!releasePending && fireworkMode && (!hovering || hoverFirework.get())) {
+        if (!releasePending
+            && fireworkMode
+            && (route == null || !route.suppressFirework())
+            && (!hovering || hoverFirework.get())) {
             // ★2.1.10：**不动视角**。方向由包本身携带（见 launchFirework），
             //   2.1.7~2.1.9 用 `interactItem` 只能取"玩家当前视角"，所以被迫先 setPitch/setYaw
             //   → 屏幕上就是"一直被强行转头"。现在改走后台发包，视角完全不动。
@@ -874,6 +1002,14 @@ public class ElytraControl extends Module {
                 Vec3d n = realVector.normalize();
                 aimPitch = ElytraPhysics.rotationToPitch(n);
                 aimYaw = ElytraPhysics.rotationToYaw(n);
+            }
+            if (route != null
+                && route.altitudeAssist()
+                && hovering
+                && Double.isFinite(route.altitudeTargetY())
+                && player.getY() < route.altitudeTargetY() - 0.02) {
+                aimPitch = -90.0f;
+                aimYaw = player.getYaw();
             }
             // ★★2.1.11 静默转头（这才是"不改视角也能转向"的关键，照抄 SFH 的
             //   `markForResetRot()` + `LegalMovementManager.postProgress` 里的 `playerStatus.restoreRotation()`）：
@@ -916,9 +1052,21 @@ public class ElytraControl extends Module {
         // 必须放在 setVelocity 之后、且只在悬停那一 tick：原版 travel 被取消 → 本 tick 零位移、
         // 零速度积累 → 本地与服务端不产生分歧（这才是 SFH 悬停守得住高度的原因）。
         // ★2.3.31：压住阶段**必须**取消 travel（这一条是"纹丝不动"的关键，不受「悬停时取消travel」设置影响）。
+        boolean cancelled = false;
         if (hovering && (releasePending || cancelTravelOnHover.get())) {
             event.cancel();
+            cancelled = true;
             travelCancelCount++;
+        }
+
+        if (route != null) {
+            lastRouteResult = new RouteResult(
+                wayVector,
+                realVector,
+                hovering,
+                cancelled,
+                lastFireworkTick != fireworkTickBefore
+            );
         }
 
         // ---------- 7. ★详细日志（写进 latest.log，不是聊天栏） ----------
@@ -927,7 +1075,7 @@ public class ElytraControl extends Module {
             log("%s 请求=(%.2f,%.2f,%.2f) 注入=(%.3f,%.3f,%.3f) 速度=(%.3f,%.3f,%.3f)"
                     + " 位置=(%.2f,%.2f,%.2f) 滑翔=%b 悬停=%b 锚点=%s 回滚=%d 无重力=%b"
                     + " | 本tick位移=(%.3f,%.3f,%.3f) 取消travel=%d 位置校正=%d 速度校正=%d",
-                flightMode.get(), input.x, input.y, input.z,
+                route == null ? flightMode.get() : "路线控制", input.x, input.y, input.z,
                 realVector.x, realVector.y, realVector.z, v.x, v.y, v.z,
                 player.getX(), player.getY(), player.getZ(), player.isGliding(), hovering,
                 hoverAnchor == null ? "-" : String.format("%.2f,%.2f,%.2f", hoverAnchor.x, hoverAnchor.y, hoverAnchor.z),
@@ -939,7 +1087,7 @@ public class ElytraControl extends Module {
         if (debug.get() && ++debugTicks >= 20) {
             debugTicks = 0;
             info("§7[鞘翅控制] 模式=%s 请求=(%.2f, %.2f, %.2f) 注入=(%.3f, %.3f, %.3f) %s",
-                flightMode.get(), input.x, input.y, input.z,
+                route == null ? flightMode.get() : "路线控制", input.x, input.y, input.z,
                 realVector.x, realVector.y, realVector.z,
                 hovering ? "§b悬停中" : "");
         }

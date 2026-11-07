@@ -2,7 +2,6 @@ package fuyi.modid.ancient.fly.events;
 
 import meteordevelopment.meteorclient.events.Cancellable;
 import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.util.math.Vec3d;
 
 /**
  * LeavesHack TravelEvent 移植：玩家 travel（移动）前/后钩子，用于持续甲飞的 velocity 控制。
@@ -18,16 +17,12 @@ public class TravelEvent extends Cancellable {
     public enum Phase {
         /** travel 之前（速度注入点）。 */
         PRE,
-        /** 原版滑翔递推完成、最终 setVelocity 之前（服务端盒内提交点）。 */
-        FINAL,
         /** travel 返回之后（还原点）。 */
         POST
     }
 
     private final PlayerEntity entity;
     public final Phase phase;
-    private Vec3d simulatedVelocity;
-    private Vec3d replacementVelocity;
 
     public TravelEvent(PlayerEntity entity, Phase phase) {
         this.entity = entity;
@@ -41,28 +36,5 @@ public class TravelEvent extends Cancellable {
 
     public PlayerEntity getEntity() {
         return entity;
-    }
-
-    /**
-     * FINAL 阶段由 mixin 填入原版 {@code calcGlidingVelocity} 的结果。
-     * 这是服务端预测链的 {@code v3}，控制律不得用 PRE 自己伪造。
-     */
-    public Vec3d simulatedVelocity() {
-        return simulatedVelocity;
-    }
-
-    public void setSimulatedVelocity(Vec3d simulatedVelocity) {
-        this.simulatedVelocity = simulatedVelocity;
-    }
-
-    /**
-     * FINAL 阶段的控制律返回值。null 表示保留原版模拟速度。
-     */
-    public Vec3d replacementVelocity() {
-        return replacementVelocity;
-    }
-
-    public void setReplacementVelocity(Vec3d replacementVelocity) {
-        this.replacementVelocity = replacementVelocity;
     }
 }
