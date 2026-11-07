@@ -616,9 +616,6 @@ public class ChestTest extends Module {
     private int noMoveTicks = 0;
     /** 因服务端校正而重规划时，必须原样使用校正后的身体格，禁止再“自愈”回旧井内起点。 */
     private boolean plannerStartMustBeExact = false;
-    /** 起飞后竖直离井：脚底起点与引导 tick。 */
-    private double takeoffGuideStartY = Double.NaN;
-    private int takeoffGuideTicks = 0;
     /** 普通航线竖向控制器：按拐点锁住俯仰符号，不再逐拍翻面。 */
     private int routeVerticalIdx = -1;
     private float routeVerticalYaw = 0.0f;
@@ -791,9 +788,6 @@ public class ChestTest extends Module {
     /** ★2.6.43 修问题6「被拽回处理」：被服务端校正后，人离**剩余路径折线** ≤此值（格）就续飞
      *  当前路径，不整段 releaseDropState()+beginLeg() 重规划重进近（走廊侧向 ±2 → 容差给 4 格）。 */
     private static final double SETBACK_CONTINUE_MAX_OFF = 2.0;
-    /** 起飞确认滑翔后，先在原列竖直离开井口，再允许第一段水平转向。 */
-    private static final double TAKEOFF_MIN_ASCENT = 1.0;
-    private static final int TAKEOFF_GUIDE_MAX_TICKS = 8;
     /** ★2.3.39：竖直进来的拐点，"高度上也到了"的容差（格）——超过它就继续飞这一段，不再算到点。 */
     private static final double VERT_ARRIVE_TOL = 0.25;
     /** ★2.3.39：同一个拐点"横向已到、高度差补不下来"的兜底 tick（被方块顶住时放行，绝不卡死）。 */
@@ -1192,8 +1186,6 @@ public class ChestTest extends Module {
         deferredTargets.clear();
         retryPass = false;
         climbTicks = 0;
-        takeoffGuideStartY = Double.NaN;
-        takeoffGuideTicks = 0;
         plannerStartMustBeExact = false;
         plannerCorridor = null;
         plannerWaiver = FlightCorridor.NONE;
@@ -2551,7 +2543,6 @@ public class ChestTest extends Module {
         entryCDBest = Double.MAX_VALUE;
         entryCDStall = 0;
         entryLiftFloor = 0;
-        entryNearAltitudeRecovering = false;
         entrySettling = false;
         entrySettleTicks = 0;
         engageFlightStack();
@@ -2586,7 +2577,6 @@ public class ChestTest extends Module {
         entryHoldTicks = 0;
         entrySettling = false;      // ★2.6.131：关鞘后"静止一小会"同样从零开始
         entrySettleTicks = 0;
-        entryNearAltitudeRecovering = false;
         entryRoute = null;          // ★2.6.137：新的飞行段 → A→C→D→B 折线作废
         shaftPartialLeg = false;
         shaftFallbackHops = 0;
@@ -2773,8 +2763,6 @@ public class ChestTest extends Module {
         retryPass = false;
         climbTicks = 0;
         plannerStartMustBeExact = false;
-        takeoffGuideStartY = Double.NaN;
-        takeoffGuideTicks = 0;
         routeVerticalIdx = -1;
         chestTerminalControllerActive = false;
         chestTerminalTicks = 0;
@@ -3350,7 +3338,7 @@ public class ChestTest extends Module {
             + "首个保留拐点 wpIdx=%d，总拐点 %d，队列就绪 %d/%d → 直接起飞",
             driftX, driftY, driftZ, drift, wpIdx, waypoints.size(),
             preQueueReadyCount(), PRE_QUEUE_MAX));
-        beginTakeoff("复用预规划路径");
+        beginPlannedLeg("复用预规划路径");
         fillPreQueue();      // 立刻补上再后面的航段
         return true;
     }
@@ -4193,7 +4181,6 @@ public class ChestTest extends Module {
         //   落地水也来不及）。现在改成"玩家比目标高多少"，正数 = 还要下降。
         double dyDown = p.getY() - chest.getY();
         boolean overColumn = horiz <= ENTRY_HOLD_ALIGN;
-        boolean nearColumn = horiz <= FINE_APPROACH_DIST;
         // ② D → B：到列心后竖直下降到 chest（= B 上方那一格），**这一步没走完绝不收工**
         if (overColumn && dyDown > 0.8) {
             entryCDStall = 0;
@@ -4227,57 +4214,9 @@ public class ChestTest extends Module {
             entrySettleTicks = 0;
             return;
         }
-        // 近目标时不能再把“水平没有继续缩小”当成撞墙抬升。历史上每次 21 tick 停滞都在这里
-        // 把 C 抬到目标上方十几格，随后又下降，形成旋转和上下飞。
-        if (nearColumn) {
-            entryCDStall = 0;
-            entryCDBest = Math.min(entryCDBest, horiz);
-            // 对位期间掉到目标层附近时先补回一点安全高度，避免横移过程中擦到井沿。
-            if (!entryNearAltitudeRecovering && p.getY() < chest.getY() + 2.5) {
-                entryNearAltitudeRecovering = true;
-            }
-            if (entryNearAltitudeRecovering) {
-                if (p.getY() >= chest.getY() + 5.0) {
-                    entryNearAltitudeRecovering = false;
-                } else {
-                    aimFly(p.getYaw(), -90.0f);
-                    engine.dirFly = true;
-                    engine.dirSpeed = 0.45;
-                    if (entryDirectTicks++ % 20 == 0) {
-                        System.out.println(String.format(logTag
-                            + " 入城落地段（近列保高）：脚 y=%.2f，目标 y=%d，距列心 %.2f 格 → 补到安全高度",
-                            p.getY(), chest.getY(), horiz));
-                    }
-                    return;
-                }
-            }
-            // 近距离按单轴对位：一次只修 X 或 Z，速度不超过剩余误差的一半。
-            double adx = Math.abs(tdx), adz = Math.abs(tdz);
-            float axisYaw;
-            double axisError;
-            if (adx >= adz) {
-                axisYaw = tdx >= 0.0 ? -90.0f : 90.0f;
-                axisError = adx;
-            } else {
-                axisYaw = tdz >= 0.0 ? 0.0f : 180.0f;
-                axisError = adz;
-            }
-            double speed = Math.min(FINE_APPROACH_SPEED, Math.max(0.04, axisError * 0.5));
-            aimFly(axisYaw, 0.0f);
-            engine.dirFly = true;
-            engine.dirSpeed = speed;
-            if (entryDirectTicks++ % 20 == 0) {
-                System.out.println(String.format(logTag
-                    + " 入城落地段（近列单轴对位）：距 D %.2f 格（dx=%.2f dz=%.2f），脚 y=%.2f，步长 %.2f",
-                    horiz, tdx, tdz, p.getY(), speed));
-            }
-            return;
-        }
-        // ① A → C：只有离目标列较远时才维护 C 高度。使用 2 格回差，达到一次后不会在阈值上逐拍互翻。
+        // ① A → C：先竖直爬到 C 的高度（C 与玩家同 XZ）。到过 C 就闩死，不与 D→B 逐拍互翻。
         if (p.getY() >= cy - 0.6) {
             entryClimbedToC = true;
-        } else if (entryClimbedToC && p.getY() < cy - 2.0) {
-            entryClimbedToC = false;
         }
         if (!entryClimbedToC && p.getY() < cy - 0.6) {
             aimFly(p.getYaw(), -90.0f);
@@ -4323,8 +4262,6 @@ public class ChestTest extends Module {
     private static final int ENTRY_FLAT_MAX = 256;
     /** ★2.6.156：已经爬到过 C（A→C 只走一次，防止和 D→B 在 cy-0.6 这条线上每拍对打）。 */
     private boolean entryClimbedToC = false;
-    /** 近列保高使用 2.5→5 格回差，避免在阈值上来回切换。 */
-    private boolean entryNearAltitudeRecovering = false;
     /** ★2.6.159：C→D 平飞的"最好进度 / 停滞拍数 / 下一次规划的最低抬高"（撞墙就抬高层重规划）。 */
     private double entryCDBest = Double.MAX_VALUE;
     private int entryCDStall = 0;
@@ -4898,7 +4835,7 @@ public class ChestTest extends Module {
         if (!entryLanding && !shaftPartialLeg) {
             fillPreQueue();    // ★管线：开始飞这一箱的同时，把后面一程也算上（永远保持两条已规划路线）
         }
-        beginTakeoff(shaftPartialLeg ? "线段接力路径规划完成，先飞交点" : "规划完成");
+        beginPlannedLeg(shaftPartialLeg ? "线段接力路径规划完成，先飞交点" : "规划完成");
     }
 
     /** 飞行中卡住 → 用当前位置重新规划（真正的动态避障，而非固定后退+横移）。 */
@@ -4978,6 +4915,58 @@ public class ChestTest extends Module {
         }
     }
 
+    /**
+     * 任务层把已完成的路线交还给飞行层。
+     *
+     * <p>玩家已经在空中滑翔时，路线就绪意味着可以直接消费当前航段；此时撤销悬停、
+     * 再走一遍地面起飞，会让人在箱顶自由落体。只有玩家确实没有滑翔时，才启动起飞序列。
+     */
+    private void beginPlannedLeg(String why) {
+        ClientPlayerEntity p = mc.player;
+        if (p == null || !p.isGliding()) {
+            beginTakeoff(why);
+            return;
+        }
+
+        smoothWaypoints();
+        releaseKeys();
+        zeroHorizontalVelocity();
+        resetStuck();
+        waitTicks = 0;
+        climbTicks = 0;
+        takeoff.disarm(p);
+        engine.dirFly = false;
+        engine.hoverFreeze = true;   // 本 tick 仍停在当前箱顶，下一 tick 由航段控制器接管
+        skipPassedWaypoints();
+
+        if (waypoints == null || waypoints.isEmpty()) {
+            phase = Phase.PLAN;
+            return;
+        }
+
+        Vec3d firstTarget = waypoints.get(Math.min(wpIdx, waypoints.size() - 1));
+        boolean directConnectionClear = bodyClear(
+            p.getBlockX(), MathHelper.floor(headY()), p.getBlockZ(),
+            MathHelper.floor(firstTarget.x), MathHelper.floor(firstTarget.y),
+            MathHelper.floor(firstTarget.z));
+        if (!directConnectionClear) {
+            System.out.println(String.format(logTag
+                + " [空中交接] 路线首段从当前位置连接不通：wpIdx=%d/%d（%s）"
+                + " → 保持滑翔，从当前权威位置重新规划",
+                wpIdx + 1, waypoints.size(),
+                fmtCell(new GridPathPlanner.Cell(MathHelper.floor(firstTarget.x),
+                    MathHelper.floor(firstTarget.y), MathHelper.floor(firstTarget.z)))));
+            releaseDropState();
+            phase = Phase.PLAN;
+            return;
+        }
+
+        phase = Phase.FLY;
+        System.out.println(logTag + " " + why
+            + "：玩家已在滑翔 → 保持当前悬停，直接接入航段（拐点 "
+            + waypoints.size() + " 个）");
+    }
+
     private void beginTakeoff(String why) {
         // ★2.6.245（A · 航段合并）：每一段起飞前先把稠密航点合成直段（只合并共线点，形状不变）
         smoothWaypoints();
@@ -5023,29 +5012,6 @@ public class ChestTest extends Module {
                 waitTicks = 0;
                 phase = Phase.PLAN;
                 System.out.println(logTag + " 已滑翔但还没有路径 → 转 PLAN 先规划");
-                return;
-            }
-
-            // 服务端刚确认滑翔时，人往往还在 1×1 竖井/箱列顶部。先沿原列竖直离开井口，
-            // 不在同一 tick 立刻横转；否则服务端按站立/滑翔碰撞预测会把首段横向位移校正回去。
-            if (Double.isNaN(takeoffGuideStartY)) takeoffGuideStartY = mc.player.getY();
-            boolean hasAscentRoom = bodyClear(
-                mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ(),
-                mc.player.getBlockX(), mc.player.getBlockY() + 1, mc.player.getBlockZ());
-            if (takeoffGuideTicks < TAKEOFF_GUIDE_MAX_TICKS
-                    && hasAscentRoom
-                    && mc.player.getY() < takeoffGuideStartY + TAKEOFF_MIN_ASCENT) {
-                if (takeoffGuideTicks++ == 0) {
-                    System.out.println(String.format(logTag
-                        + " [起飞离井] 已确认滑翔，先在原列竖直上升 %.1f 格再进入水平航段（y=%.2f）",
-                        TAKEOFF_MIN_ASCENT, mc.player.getY()));
-                }
-                releaseKeys();
-                zeroHorizontalVelocity();
-                aimFly(mc.player.getYaw(), -90.0f);
-                engine.hoverFreeze = false;
-                engine.dirFly = true;
-                engine.dirSpeed = 0.35;
                 return;
             }
 
@@ -6198,7 +6164,10 @@ public class ChestTest extends Module {
             speed = OPEN_HOLD_V;
         }
 
-        aimFly(chestTerminalYaw, chestTerminalPitch);
+        // 箱顶下降只改注入向量，保持上一段平飞律留下的真实水平姿态；
+        // 到 OPEN 后由 doOpenChest() 的 lookAtPoint() 再真正转头看箱子。
+        injectDirection(chestTerminalYaw, chestTerminalPitch);
+        faceAwayFromWall(p);
         engine.hoverFreeze = false;
         engine.dirFly = true;
         engine.dirSpeed = speed;
@@ -6226,7 +6195,7 @@ public class ChestTest extends Module {
             float yaw = MathHelper.wrapDegrees(
                 (float) Math.toDegrees(Math.atan2(-dx, dz)));
             double speed = Math.min(0.15, Math.max(0.05, h * 0.45));
-            injectDirection(yaw, 0.0f);
+            aimFly(yaw, 0.0f);
             engine.hoverFreeze = false;
             engine.dirFly = true;
             engine.dirSpeed = speed;
@@ -6247,9 +6216,10 @@ public class ChestTest extends Module {
         else if (dy < -0.6) routeVerticalPitch = 90.0f;
 
         double speed = MathHelper.clamp(Math.abs(dy) * 0.5, 0.25, 0.60);
-        // 非开箱竖向段只改变注入方向，保留玩家当前实际姿态；
-        // 实际视角只在箱顶控制器进入悬停/开箱阶段时修改。
+        // 非开箱竖向段只改变注入方向；真实姿态保持水平并背对贴墙，
+        // 这样服务端看到的是合法的平飞姿态，而不是随注入方向逐拍翻转。
         injectDirection(routeVerticalYaw, routeVerticalPitch);
+        faceAwayFromWall(p);
         engine.hoverFreeze = false;
         engine.dirFly = true;
         engine.dirSpeed = speed;
@@ -7317,7 +7287,6 @@ public class ChestTest extends Module {
         entryHoldTicks = 0;
         entrySettling = false;      // ★2.6.131
         entrySettleTicks = 0;
-        entryNearAltitudeRecovering = false;
         shaftPartialLeg = false;
         shaftFallbackPoint = null;
         exitDescending = false;
