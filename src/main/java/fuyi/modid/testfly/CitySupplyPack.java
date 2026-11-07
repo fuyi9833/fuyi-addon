@@ -3964,7 +3964,9 @@ public final class CitySupplyPack {
                 // ★2.6.252：整个末影箱扫完都没有"还装着该物品"的盒 → 这才是真的取尽
                 // ★2.6.257（用户 2026-11-05）：**本轮有过操作失败（开不了屏/SH 卡死）时，
                 //   "扫不到盒"不算缺货** —— 那种情况末影箱内容根本没读到，误置会导致错误关功能。
-                if (!opFailure) stockShort = true;
+                // 食物是可选补给：盒内没有勾选的某种食物只会让本轮显示“食物未补足”，
+                // 不能污染关键物资缺货标记并暂停整个古城运行。
+                if (!opFailure && !foodMode) stockShort = true;
                 found = false;
                 return true;
             }

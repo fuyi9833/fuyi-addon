@@ -668,6 +668,14 @@ public class AncientCityFly extends Module {
 
     @Override
     public void onActivate() {
+        // 中断状态只属于当前持有会话；重新开启必须从全新检测/搜索入口开始，
+        // 不能把上次补给失败留下的 suspended 带进新会话。
+        if (suspended) {
+            System.out.println("[古城飞行] 启动：清除上次会话残留的中断状态（" + suspendReason + "）");
+        }
+        suspended = false;
+        suspendReason = "";
+        suspendResumeToShaft = false;
         phase = Phase.SELECT;
         // ★2.6.98（用户要求）：古城飞行接管期间，ElytraFlight 的起飞/降落提示也不再进聊天栏（只写日志）。
         ElytraFlight.setChatMuted(true);
@@ -769,6 +777,9 @@ public class AncientCityFly extends Module {
 
     @Override
     public void onDeactivate() {
+        suspended = false;
+        suspendReason = "";
+        suspendResumeToShaft = false;
         // ★2.6.78：整批复用的古城结构搜索会话持有解压模板的临时目录 → 关模块时释放。
         //   正在枚举的话不硬抽（会把后台任务正在用的 session 抽掉），只打一个"关完再关"的标记，
         //   由那个后台任务收尾时自己关掉（见 startEnumeration）。
