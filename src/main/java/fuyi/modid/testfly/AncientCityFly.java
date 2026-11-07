@@ -637,12 +637,18 @@ public class AncientCityFly extends Module {
             + " → 按「继续被中断的运行」恢复"
             + (resumeToShaft ? "（会先走回竖井列再继续下挖）" : ""));
         note("§e[fuyi] 已中断：%s → 按快捷键继续", suspendReason);
+        String missing = citySupply == null ? "" : citySupply.criticalMissingSummary();
+        String hudDetail = suspendReason
+            + (missing.isEmpty() ? "" : "；缺少：" + missing)
+            + "；可手动移动，按「继续被中断的运行」恢复";
+        HudStatus.error("已中断：" + hudDetail);
     }
 
     /** ★2.6.259：按快捷键恢复被中断的运行。 */
     private void resumeSuspended() {
         if (!suspended) return;
         suspended = false;
+        HudStatus.clear();
         waitTicks = 0;
         if (suspendResumeToShaft && descentReturnColumn != null) {
             vertDigStarted = false;
@@ -984,7 +990,6 @@ public class AncientCityFly extends Module {
         if (mc.player == null || mc.world == null) return;
         // ★2.6.259（用户 2026-11-05 裁定）：**中断期间不做任何自动动作**；只认「继续」快捷键。
         if (suspended) {
-            releaseMoveKeys();
             if (resumeSuspendedKey.get().isPressed()) {
                 resumeSuspended();
             }

@@ -198,6 +198,16 @@ public final class CitySupplyRunner {
         return pack != null && pack.isOpFailure();
     }
 
+    /** 本次补给无法补足的物资明细，供 HUD 和中断提示使用。 */
+    public String missingSummary() {
+        return pack == null ? "" : pack.missingSummary();
+    }
+
+    /** 只有关键物资缺货才允许触发整轮中断。 */
+    public String criticalMissingSummary() {
+        return pack == null ? "" : pack.criticalMissingSummary();
+    }
+
     /**
      * ★2.6.89（用户 2026-10-20 原话："下挖当然要先走回竖井，不然我反馈给你做什么？"）：
      * 补给触发那一刻定下的**竖井列**（= 日志里的「竖井格」{@link #baseOrigin}）。
@@ -1911,7 +1921,9 @@ public final class CitySupplyRunner {
         screenProgressHash = 0;
         if (s == CitySupplyPack.Status.STOP) {
             String why = pack.lastFailMessage();
-            HudStatus.fail("补给停止（详见日志）");
+            String missing = pack.missingSummary();
+            HudStatus.fail(missing.isEmpty() ? "补给停止：" + (why == null || why.isEmpty() ? "未知" : why)
+                : "补给停止，未补足：" + missing);
             chat("§c[古城飞行][y0补给] 补给/打包触发停止条件：" + (why == null || why.isEmpty() ? "未知" : why)
                     + " → 收回末影箱/归还盒子后继续后续环节（软跳过，不硬停）。");
             lastReason = "引擎层软跳过：" + (why == null ? "未知" : why);
@@ -1922,8 +1934,9 @@ public final class CitySupplyRunner {
         // DONE：装盒 + 取物 + 修补全部跑完（引擎层 FINISH 已还盒并挖回它认识的末影箱）
         declutterInventory(client);
         if (pack.isIncomplete()) {
-            HudStatus.fail("补给未补足（详见日志）");
-            chat("§c[古城飞行][y0补给] 本轮补给存在无法补足的物资（其余环节已完成）。");
+            String missing = pack.missingSummary();
+            HudStatus.fail(missing.isEmpty() ? "补给未补足（详见日志）" : "未补足：" + missing);
+            chat("§c[古城飞行][y0补给] 本轮补给存在无法补足的物资：" + missing + "（其余环节已完成）。");
         }
         // ★顺序照搬自动宝库：PACK 完成 → SUPPLY_STASH（还盒/收回末影箱的双保险）→ SUPPLY_OFFHAND（副手图腾）→ 复原
         phase = Phase.STASH;

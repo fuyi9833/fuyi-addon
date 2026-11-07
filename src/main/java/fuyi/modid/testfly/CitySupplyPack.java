@@ -123,6 +123,10 @@ public final class CitySupplyPack {
      */
     private boolean stockShort = false;
     private boolean opFailure = false;
+    /** 真缺货/关键缺项的可读明细，供右上角中断提示直接展示。 */
+    private final java.util.LinkedHashSet<String> criticalMissing = new java.util.LinkedHashSet<>();
+    /** 候选食物等可选项目缺失；最终总量达标时清空，不阻断主流程。 */
+    private final java.util.LinkedHashSet<String> optionalMissing = new java.util.LinkedHashSet<>();
     /** 取盒失败（放置/开盒）的检查-修复-重试次数。 */
     private int shRetries = 0;
     private static final int SH_RETRY_MAX = 3;
@@ -140,6 +144,30 @@ public final class CitySupplyPack {
     /** ★2.6.256：本轮出现过"操作失败"（放置/开盒/搬运），但**不代表缺货**，不许关功能。 */
     public boolean isOpFailure() {
         return opFailure;
+    }
+
+    public String criticalMissingSummary() {
+        return String.join("、", criticalMissing);
+    }
+
+    public String missingSummary() {
+        String critical = criticalMissingSummary();
+        String optional = String.join("、", optionalMissing);
+        if (critical.isEmpty()) return optional;
+        if (optional.isEmpty()) return critical;
+        return critical + "；可选未补：" + optional;
+    }
+
+    private void recordCriticalMissing(String detail) {
+        if (detail == null || detail.isBlank()) return;
+        supplyIncomplete = true;
+        criticalMissing.add(detail);
+        HudStatus.fail("关键物资未补足：" + detail);
+    }
+
+    private void recordOptionalMissing(String item) {
+        if (item == null || item.isBlank()) return;
+        optionalMissing.add(item);
     }
 
     /**
@@ -834,6 +862,8 @@ public final class CitySupplyPack {
         wornRepairLogged = false;   // ★2.3.40 ④：每轮补给重新打一次「身上装备修补」说明
         lastFailMessage = "";
         supplyIncomplete = false; // 复位缺项标记（req2）
+        criticalMissing.clear();
+        optionalMissing.clear();
         stockShort = false;       // ★2.6.256：本轮"真缺货"标记
         opFailure = false;        // ★2.6.256：本轮"操作失败"标记（不关功能）
         shRetries = 0;            // ★2.6.256：取盒检查-修复-重试计数
@@ -1087,7 +1117,7 @@ public final class CitySupplyPack {
                     // 上一轮 fetch 已结束（成功或失败）：若失败（盒内不足/无盒），软跳过，不阻断其余补给
                     if (fwFetch.failMessage() != null && !fwFetch.failMessage().isEmpty()) {
                         supplyIncomplete = true; // 缺项标记（req2）
-                        HudStatus.fail("烟花未补足（详见日志）");
+                        recordCriticalMissing("烟花未补足");
                         chat("§e[fuyi] 烟花补足未完成：" + fwFetch.failMessage() + "（跳过，其余补给继续）");
                     }
                     // ★2.6.249（用户 2026-11-04："补给时没有补足烟花还继续行动了"）：
@@ -1102,6 +1132,7 @@ public final class CitySupplyPack {
                                                  : "烟花未补满（" + fwNow + "/" + fwTarget + "，本轮操作失败）");
                         if (realShort) {
                             supplyIncomplete = true;
+                            recordCriticalMissing("烟花 " + fwNow + "/" + fwTarget);
                             chat("§c[fuyi] 烟花只补到 " + fwNow + "/" + fwTarget + "（末影箱里确实没有更多）→ 记为缺项");
                         } else {
                             chat("§e[fuyi] 烟花只补到 " + fwNow + "/" + fwTarget + "（本轮取物操作失败，非缺货）→ 继续，不关功能");
@@ -1115,7 +1146,7 @@ public final class CitySupplyPack {
                 if (r == Fetch.Result.STOP) {
                     // 软跳过：盒内不足或无盒，不阻断其余补给（图腾/食物/修补照常）
                     supplyIncomplete = true; // 缺项标记（req2）
-                    HudStatus.fail("烟花未补足（详见日志）");
+                    recordCriticalMissing("烟花未补足");
                     chat("§e[fuyi] 烟花补足失败：" + fwFetch.failMessage() + "（跳过，其余补给继续）");
                     step = nextAfterFireworks();   // ★2.3.43
                     return Status.BUSY;
@@ -1146,7 +1177,7 @@ public final class CitySupplyPack {
                 if (r == Fetch.Result.STOP) {
                     // 末影箱内无足够不死图腾：软跳过，不阻断其余补给（烟花/食物/修补照常）。
                     supplyIncomplete = true; // 缺项标记（req2）
-                    HudStatus.fail("不死图腾未补足（详见日志）");
+                    recordCriticalMissing("不死图腾未补足");
                     chat("§e[fuyi] 末影箱内无足够不死图腾，跳过图腾补足（其余补给继续）。");
                     step = Step.FW_FETCH;
                     return Status.BUSY;
@@ -1223,7 +1254,7 @@ public final class CitySupplyPack {
                         // 上一轮取物已结束（成功或失败）：失败就软跳过这一种，不阻断其余补给。
                         if (foodFetch.failMessage() != null && !foodFetch.failMessage().isEmpty()) {
                             supplyIncomplete = true; // 缺项标记（req2）
-                            HudStatus.fail("食物未补足（详见日志）");
+                            recordOptionalMissing("食物 " + nameOf(want) + " 未补足");
                             chat("§e[古城飞行][y0补给] 食物「" + nameOf(want) + "」补足未完成："
                                     + foodFetch.failMessage() + "（跳过这一种，其余补给继续）");
                         }
@@ -1231,11 +1262,11 @@ public final class CitySupplyPack {
                         foodFetch.reset();
                         continue;
                     }
-                    Fetch.Result r = foodFetch.tick(client, player, want, need);
+                    Fetch.Result r = foodFetch.tickOptional(client, player, want, need);
                     if (r == Fetch.Result.STOP) {
                         // 软跳过：末影箱内没这种食物 / 无盒 / 背包无空位，不阻断其余补给。
                         supplyIncomplete = true; // 缺项标记（req2）
-                        HudStatus.fail("食物未补足（详见日志）");
+                        recordOptionalMissing("食物 " + nameOf(want) + " 未补足");
                         chat("§e[古城飞行][y0补给] 食物「" + nameOf(want) + "」补足失败："
                                 + foodFetch.failMessage() + "（跳过这一种，其余补给继续）");
                         foodIdx++;
@@ -1244,6 +1275,7 @@ public final class CitySupplyPack {
                     }
                     if (r == Fetch.Result.READY) {
                         // 这一种已取到缺口量 → 先兜底还回借来的潜影盒，再进「装备修补」。
+                        if (countFood(player) >= FOOD_TARGET) optionalMissing.clear();
                         chat("§a[古城飞行][y0补给] 食物「" + nameOf(want) + "」已补（身上共 "
                                 + countFood(player) + "/" + FOOD_TARGET + "）→ 进装备修补。");
                         foodQueue = null;
@@ -1256,7 +1288,7 @@ public final class CitySupplyPack {
                 }
                 // ⑤ 勾选的种类全部试完仍未到 FOOD_TARGET → 照 SupplyPack 原语义软跳过，进装备修补（绝不卡住）。
                 supplyIncomplete = true; // 缺项标记（req2）
-                HudStatus.fail("食物未补足（详见日志）");
+                recordOptionalMissing("食物 " + countFood(player) + "/" + FOOD_TARGET);
                 chat("§e[古城飞行][y0补给] 勾选的 " + foodQueue.size() + " 种食物都试过了，身上共 "
                         + countFood(player) + "/" + FOOD_TARGET + "（末影箱内不够）→ 跳过剩余食物补给，进装备修补。");
                 foodQueue = null;
@@ -1282,7 +1314,7 @@ public final class CitySupplyPack {
                     // 带上精确原因，便于区分「盒里没瓶 / 根本没盒 / 背包满抽不出」。
                     String detail = repairFetch.failMessage();
                     supplyIncomplete = true; // 缺项标记（req2）
-                    HudStatus.fail("附魔之瓶未取到，修补跳过（详见日志）");
+                    recordCriticalMissing("附魔之瓶未取到");
                     chat("§e[fuyi] 末影箱内无可用附魔之瓶（" + (detail != null && !detail.isEmpty() ? detail : "详情见上方") + "），跳过装备修补（其余补给继续）。");
                     step = Step.FINISH;
                     return Status.BUSY;
@@ -3199,6 +3231,8 @@ public final class CitySupplyPack {
         private Item item;
         private int minHave;
         private boolean foodMode = false; // 食物模式：按「任意食物」补足，而非单一 Item
+        /** 可选候选（例如某一种食物）：缺货只记录提示，不污染关键物资 stockShort。 */
+        private boolean optionalStock = false;
         private Ph ph = null;
         private ContainerAccess access;
         // ============ ★2.6.23 项6 ============
@@ -3294,6 +3328,7 @@ public final class CitySupplyPack {
             item = null;
             minHave = 0;
             foodMode = false;
+            optionalStock = false;
             ph = null;
             access = null;
             sweepAccess = null;   // ★2.6.23 项6
@@ -3360,7 +3395,14 @@ public final class CitySupplyPack {
         /** 食物模式入口：按「任意食物」补足到 minHave（多品种合计）。 */
         Result tickFood(MinecraftClient client, ClientPlayerEntity p, int minHave) {
             this.foodMode = true;
+            this.optionalStock = true;
             return tick(client, p, null, minHave);
+        }
+
+        /** 指定的可选物品：仍按具体 Item 取物，但缺货不算关键物资缺货。 */
+        Result tickOptional(MinecraftClient client, ClientPlayerEntity p, Item item, int minHave) {
+            this.optionalStock = true;
+            return tick(client, p, item, minHave);
         }
 
         Result tick(MinecraftClient client, ClientPlayerEntity p, Item item, int minHave) {
@@ -3966,7 +4008,10 @@ public final class CitySupplyPack {
                 //   "扫不到盒"不算缺货** —— 那种情况末影箱内容根本没读到，误置会导致错误关功能。
                 // 食物是可选补给：盒内没有勾选的某种食物只会让本轮显示“食物未补足”，
                 // 不能污染关键物资缺货标记并暂停整个古城运行。
-                if (!opFailure && !foodMode) stockShort = true;
+                if (!opFailure && !optionalStock) {
+                    stockShort = true;
+                    recordCriticalMissing(nameOf(item));
+                }
                 found = false;
                 return true;
             }

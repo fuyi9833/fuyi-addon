@@ -6226,7 +6226,7 @@ public class ChestTest extends Module {
             float yaw = MathHelper.wrapDegrees(
                 (float) Math.toDegrees(Math.atan2(-dx, dz)));
             double speed = Math.min(0.15, Math.max(0.05, h * 0.45));
-            aimFly(yaw, 0.0f);
+            injectDirection(yaw, 0.0f);
             engine.hoverFreeze = false;
             engine.dirFly = true;
             engine.dirSpeed = speed;
@@ -6247,7 +6247,9 @@ public class ChestTest extends Module {
         else if (dy < -0.6) routeVerticalPitch = 90.0f;
 
         double speed = MathHelper.clamp(Math.abs(dy) * 0.5, 0.25, 0.60);
-        aimFly(routeVerticalYaw, routeVerticalPitch);
+        // 非开箱竖向段只改变注入方向，保留玩家当前实际姿态；
+        // 实际视角只在箱顶控制器进入悬停/开箱阶段时修改。
+        injectDirection(routeVerticalYaw, routeVerticalPitch);
         engine.hoverFreeze = false;
         engine.dirFly = true;
         engine.dirSpeed = speed;
@@ -7665,12 +7667,17 @@ public class ChestTest extends Module {
         aimFly(rot[0], rot[1]);
     }
 
+    /** 只改变速度注入方向，不修改玩家实际 yaw/pitch。 */
+    private void injectDirection(float yaw, float pitch) {
+        engine.dirYaw = yaw;
+        engine.dirPitch = pitch;
+    }
+
     /** 照搬 Follower：先把本地视角 snap 到注入方向，再喂引擎。 */
     private void aimFly(float yaw, float pitch) {
         mc.player.setYaw(yaw);
         mc.player.setPitch(pitch);
-        engine.dirYaw = yaw;
-        engine.dirPitch = pitch;
+        injectDirection(yaw, pitch);
     }
 
     private void resetStuck() {
