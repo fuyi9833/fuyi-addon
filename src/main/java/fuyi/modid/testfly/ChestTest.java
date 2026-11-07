@@ -730,6 +730,10 @@ public class ChestTest extends Module {
     private static final double FINE_VERT_STEP_SPEED = 0.25;
     /** ★2.6.154：刹车拍的速度（几乎为 0，但**不取消 travel**）——见刹车分支的说明。 */
     private static final double FINE_VERT_BRAKE_V = 0.02;
+    /** 箱顶控制器只在悬停层附近允许交棒；不能在穿过悬停层时靠速度门槛抢开。 */
+    private static final double CHEST_HOVER_BAND = 0.35;
+    /** 滑翔悬停时速度字段会被物理放大到约 0.85；位置稳定时允许按真实位置判停。 */
+    private static final double CHEST_HOLD_REPORTED_MAX_V = 0.90;
     /**
      * ★2.6.143：**往下走**时提前多少格开始"细接近"。
      *
@@ -5720,6 +5724,8 @@ public class ChestTest extends Module {
                 //   看起来就是上下抽动。
                 //   ⇒ 判据改成"速度小"**或**"位置连续 3 拍没动（<0.05 格）"：位置才是真话。
                 double hvNow = Math.hypot(arrVel.x, arrVel.z);
+                double hoverError = waypoints.get(wpIdx).y - (p.getY() + ALIGN_REF_HEIGHT);
+                boolean inHoverBand = Math.abs(hoverError) <= CHEST_HOVER_BAND;
                 boolean stillPos = false;
                 if (arriveLastPos != null && p.getPos().distanceTo(arriveLastPos) < 0.05) {
                     stillPos = ++arriveStillTicks >= 3;
@@ -5731,17 +5737,18 @@ public class ChestTest extends Module {
                     || horizontalContactTowardVelocity(p, arrVel);
                 // “位置不动”只有在水平速度也收住时才可作为辅助判据。
                 // 0.853 格/tick 顶着 1×1 箱列侧壁同样会显示 3 拍不动，那不是悬停。
-                boolean stillAndFree = stillPos && hvNow <= 0.45
-                    && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V && !wallContact;
-                boolean settled = (hvNow <= OPEN_ARRIVE_MAX_H
-                    && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V) || stillAndFree;
+                boolean stillAndFree = inHoverBand && stillPos && hvNow <= 0.45
+                    && Math.abs(arrVel.y) <= CHEST_HOLD_REPORTED_MAX_V && !wallContact;
+                boolean settled = inHoverBand && ((hvNow <= OPEN_ARRIVE_MAX_H
+                    && Math.abs(arrVel.y) <= OPEN_ARRIVE_MAX_V) || stillAndFree);
                 arriveGateTicks++;
-                boolean forceOpen = arriveGateTicks >= OPEN_ARRIVE_GATE_TICKS
+                boolean forceOpen = inHoverBand && arriveGateTicks >= OPEN_ARRIVE_GATE_TICKS
                     && !(wallContact && hvNow > OPEN_ARRIVE_MAX_H);
                 if (settled || forceOpen) {
                     System.out.println(logTag + " 已抵达箱上悬停位（距末拐点 <" + OPEN_ARRIVE_TOL
                         + " 格，水平速度=" + String.format("%.3f", hvNow)
                         + "，vy=" + String.format("%.3f", arrVel.y)
+                        + "，高度差=" + String.format("%.2f", hoverError)
                         + (settled ? (stillAndFree ? "，位置稳定且未贴墙=已停住" : "，速度已收住")
                             : "，圈内 2 秒兜底强制开")
                         + "）→ 悬停开箱（鞘翅全程不离律、不换甲、不落地）");
@@ -5756,6 +5763,7 @@ public class ChestTest extends Module {
                     System.out.println(logTag + " 进悬停圈但还没停住（带内累计第 " + arriveGateTicks
                         + "/" + OPEN_ARRIVE_GATE_TICKS + " tick，水平速度="
                         + String.format("%.3f", hvNow) + "，vy=" + String.format("%.3f", arrVel.y)
+                        + "，高度差=" + String.format("%.2f", hoverError)
                         + "，horizontalCollision=" + p.horizontalCollision
                         + "，wallContact=" + wallContact + "）→ 继续收速，暂不开箱");
                 }
@@ -6134,12 +6142,12 @@ public class ChestTest extends Module {
         if (chestTerminalControllerActive) return true;
         if (wpIdx != waypoints.size() - 1) return false;
         Vec3d finalWp = waypoints.get(waypoints.size() - 1);
-        return p.getPos().distanceTo(finalWp) <= FINE_APPROACH_DIST;
+        return p.getPos().distanceTo(finalWp) <= FINE_VERT_DOWN_ZONE;
     }
 
     /**
-     * 箱顶专用控制器：与「2.6.262 开箱部分」一致，只用水平对位、固定俯仰符号和
-     * 旧版停稳阈值。它不读取普通航线的 needClimb/verticalMove，也不会调用 turnAtCorner。
+     * 箱顶专用控制器：先水平对位，再按旧版“刹车两拍、下降一拍”接近悬停层。
+     * 进入 ±{@link #CHEST_HOVER_BAND} 后只给抵消重力的微小上推，绝不继续向下压进箱子。
      */
     private CornerApproach.Aim injectChestTerminalVelocity(ClientPlayerEntity p) {
         Vec3d wp = waypoints.get(waypoints.size() - 1);
@@ -6159,31 +6167,48 @@ public class ChestTest extends Module {
                 wpIdx + 1, waypoints.size(), h, verticalError));
         }
 
-        if (h > 0.30) {
-            float yaw = MathHelper.wrapDegrees(
+        if (h > 0.20) {
+            chestTerminalYaw = MathHelper.wrapDegrees(
                 (float) Math.toDegrees(Math.atan2(-dx, dz)));
             double speed = Math.min(0.15, Math.max(0.05, h * 0.45));
-            aimFly(yaw, 0.0f);
+            chestTerminalTicks = 0;
+            aimFly(chestTerminalYaw, 0.0f);
             engine.hoverFreeze = false;
             engine.dirFly = true;
             engine.dirSpeed = speed;
+            engine.law.debugCaller = phase.name() + "/chest-align";
+            engine.law.debugWaypointDistance = h;
             return CornerApproach.Aim.LEVEL_ALIGN;
         }
 
-        // 固定 yaw；高度方向使用 0.6 格回差，避免越过目标层后逐拍翻 +/-90。
-        if (verticalError > 0.6) chestTerminalPitch = -90.0f;
-        else if (verticalError < -0.6) chestTerminalPitch = 90.0f;
-        double speed = MathHelper.clamp(Math.abs(verticalError) * 0.45, OPEN_HOLD_V, 0.35);
+        double speed;
+        if (verticalError < -CHEST_HOVER_BAND) {
+            // 目标在上方，实际需要下降：沿用旧版节拍，避免连续满速下潜穿过悬停层。
+            chestTerminalPitch = 90.0f;
+            boolean stepNow = (++chestTerminalTicks % FINE_VERT_BRAKE_TICKS) == 0;
+            speed = stepNow ? FINE_VERT_STEP_SPEED : FINE_VERT_BRAKE_V;
+        } else if (verticalError > CHEST_HOVER_BAND) {
+            chestTerminalPitch = -90.0f;
+            chestTerminalTicks = 0;
+            speed = MathHelper.clamp(Math.abs(verticalError) * 0.5, FINE_VERT_STEP_SPEED, 0.60);
+        } else {
+            // 已进入悬停层：只用 0.08 向上抵消重力，位置不动，等待开箱闸门确认停稳。
+            chestTerminalPitch = -90.0f;
+            chestTerminalTicks = 0;
+            speed = OPEN_HOLD_V;
+        }
+
         aimFly(chestTerminalYaw, chestTerminalPitch);
         engine.hoverFreeze = false;
         engine.dirFly = true;
         engine.dirSpeed = speed;
-        chestTerminalTicks++;
+        engine.law.debugCaller = phase.name() + "/chest-vertical";
+        engine.law.debugWaypointDistance = h;
 
         if (chestTerminalTicks == 1 || chestTerminalTicks % 10 == 0) {
             System.out.println(String.format(logTag
-                + " [箱顶控制器] 竖直对准：水平 %.2f 格、高度差 %.2f、pitch=%.0f、vy=%.3f",
-                h, verticalError, chestTerminalPitch, p.getVelocity().y));
+                + " [箱顶控制器] 接近：水平 %.2f 格、高度差 %.2f、pitch=%.0f、speed=%.2f、vy=%.3f",
+                h, verticalError, chestTerminalPitch, speed, p.getVelocity().y));
         }
         return CornerApproach.Aim.PURE_VERTICAL;
     }
