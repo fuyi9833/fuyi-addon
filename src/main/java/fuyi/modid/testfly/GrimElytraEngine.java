@@ -699,6 +699,10 @@ public class GrimElytraEngine {
             law.restoreNoGravity();
             return;
         }
+        // FINAL 只供鞘翅律在原版递推后提交；旧甲飞路径不得把它当成 PRE。
+        if (event.phase == TravelEvent.Phase.FINAL) {
+            return;
+        }
         // ★2.0.245：事件现在带阶段（见 FlyMixinPlayerEntity：HEAD=PRE / RETURN=POST）。
         //   POST 只做还原：把本 tick 临时开过的"水平无重力"还回原值。
         //   速度注入仍然只在 PRE，语义与旧版一致（旧版两次都当 PRE，速度被写两遍）。

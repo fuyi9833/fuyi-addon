@@ -2,6 +2,7 @@ package fuyi.modid.testfly;
 
 import fuyi.modid.ancient.fly.events.TravelEvent;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
@@ -64,9 +65,11 @@ public final class ElytraControlLaw {
      * 移动包连续，服务端不会再拉回。
      */
     public boolean cancelTravelOnHover = false;
-    /** = 模块「水平无重力」，默认开。 */
-    /** 恢复 2.6.262 实测稳定的水平无重力语义；服务端校正仍会完整接收。 */
-    public boolean horizontalNoGravity = true;
+    /**
+     * 服务端看不到客户端的 noGravity。临时打开它会让客户端跳过服务端仍会施加的重力，
+     * 垂直预测从同一拍开始分叉。权威控制链必须保持关闭；字段仅为兼容旧配置保留。
+     */
+    public boolean horizontalNoGravity = false;
     /** = 模块「自动切换到烟花」，默认开。 */
     public boolean fireworkAutoSwap = true;
     /** = 模块「烟花间隔(tick)」，默认 10。 */
@@ -108,11 +111,15 @@ public final class ElytraControlLaw {
     /** 服务端位置校正后，丢弃旧的客户端速度预测链。 */
     public void acceptServerPositionCorrection() {
         lastVelocity = null;
+        nextInheritedVelocity = null;
+        clearPending();
+        lastPacketLook = null;
     }
 
     /** 下一拍从服务端确认的权威速度继续，而不是从旧预测继续。 */
     public void acceptServerVelocity(Vec3d authoritativeVelocity) {
         lastVelocity = authoritativeVelocity == null ? null : authoritativeVelocity;
+        nextInheritedVelocity = authoritativeVelocity;
     }
 
     // ==================================================================
@@ -121,6 +128,17 @@ public final class ElytraControlLaw {
 
     /** 上一 tick 实际注入的速度，供「起步平滑」用。 */
     private Vec3d lastVelocity = null;
+    /** 服务端速度包晚于本拍 PRE 到达时，下一拍必须优先使用的 v1。 */
+    private Vec3d nextInheritedVelocity = null;
+
+    // ---- FINAL 阶段交给 Grim 允许盒的待提交值 ----
+    private Vec3d pendingDesiredVelocity = null;
+    private Vec3d pendingInheritedVelocity = null;
+    private Vec3d pendingCurrentLook = null;
+    private Vec3d pendingPreviousLook = null;
+    private boolean pendingFireworkActive = false;
+    private Vec3d lastPacketLook = null;
+    private int lastServerBoxLogAge = -1000;
     private boolean fireworkSuppressedLogged = false;
     private int lastFireworkGateLogAge = -1000;
     /** 本 tick 是否临时改过 noGravity（配合 {@link #noGravityPrev} 做还原）。 */
@@ -175,6 +193,9 @@ public final class ElytraControlLaw {
     /** 换一轮跑/停机时复位（对应模块的 {@code resetState()}）。 */
     public void reset() {
         lastVelocity = null;
+        nextInheritedVelocity = null;
+        clearPending();
+        lastPacketLook = null;
         hovering = false;
         rotationSnapped = false;
         lastFireworkTick = Integer.MIN_VALUE;
@@ -199,6 +220,9 @@ public final class ElytraControlLaw {
         if (mc.player != null) mc.player.setNoGravity(false);
         hovering = false;
         lastVelocity = null;
+        nextInheritedVelocity = null;
+        clearPending();
+        lastPacketLook = null;
     }
 
     // ==================================================================
@@ -210,7 +234,12 @@ public final class ElytraControlLaw {
      * @param event  {@link TravelEvent}（PRE = 原版 travel HEAD / POST = travel RETURN）
      */
     public void onTravel(GrimElytraEngine engine, TravelEvent event) {
-        // POST = travel 已返回：只做还原，绝不再写速度（模块原样）。
+        // FINAL = 原版 calcGlidingVelocity 已完成，只能在这里提交服务端盒内候选。
+        if (event.phase == TravelEvent.Phase.FINAL) {
+            event.setReplacementVelocity(finalizeGlidingVelocity(event.simulatedVelocity()));
+            return;
+        }
+        // POST = travel 已返回：只做还原，绝不再写速度。
         if (event.phase == TravelEvent.Phase.POST) {
             restoreNoGravity();
             return;
@@ -234,11 +263,18 @@ public final class ElytraControlLaw {
         //   结论：冻结只允许发生在滑翔态；非滑翔态一律闭嘴，交给起飞组件/原版物理。
         if (!player.isGliding()) {
             lastVelocity = null;
+            clearPending();
             hovering = false;
             restoreNoGravity();
             engine.wroteYThisTick = false;   // 本 tick 的 Y 不是律写的（YTrace 归因不能留上一 tick 的脏值）
             return;
         }
+
+        // v1 必须是服务端本拍会继承的起始速度，而不是后面要提交的目标速度。
+        pendingInheritedVelocity = nextInheritedVelocity != null
+            ? nextInheritedVelocity
+            : player.getVelocity();
+        nextInheritedVelocity = null;
 
         // ---------- 1. 请求向量（模块：readInput → movementInputToVelocity；这里：引擎给的自动方向） ----------
         Vec3d controlMotion;
@@ -289,15 +325,6 @@ public final class ElytraControlLaw {
             lastVelocity = Vec3d.ZERO;
         } else {
             lastVelocity = realVector;
-        }
-
-        // ---------- 5. 水平无重力（模块原样：|vy| ≤ 0.01 且未落地） ----------
-        if (Math.abs(realVector.y) <= 0.01 && horizontalNoGravity && !player.isOnGround()) {
-            if (!noGravitySet) {
-                noGravityPrev = player.hasNoGravity();
-                noGravitySet = true;
-            }
-            player.setNoGravity(true);
         }
 
         // ---------- 5b. 烟花推进（模块 2.1.7~2.1.15 原样） ----------
@@ -362,9 +389,13 @@ public final class ElytraControlLaw {
             }
         }
 
-        // ---------- 6. 写回速度（全模块唯一的输出；模块 2.1.14 起烟花模式也恒注入） ----------
-        player.setVelocity(realVector);
-        lastInjected = realVector;
+        // ---------- 6. 记录 FINAL 待提交值（绝不能在这里写速度） ----------
+        // travel HEAD 写速度会改写原版递推的输入，而服务端仍从自己的 v1 开始递推，
+        // 下一拍必然产生预测分叉。真正写入点只在 wrapElytraFinalVelocity。
+        pendingDesiredVelocity = realVector;
+        pendingCurrentLook = player.getRotationVector().normalize();
+        pendingPreviousLook = lastPacketLook == null ? pendingCurrentLook : lastPacketLook;
+        pendingFireworkActive = FireworkUse.hasOwnedFireworkEntity();
         lastRequest = controlMotion;
 
         // 遥测：告诉引擎"这一 tick 的 Y 是鞘翅律写的"（ChestTest 的 YTrace 日志用）
@@ -381,13 +412,111 @@ public final class ElytraControlLaw {
         }
     }
 
+    /**
+     * 只在原版 v3 之后提交。
+     *
+     * <p>无烟花时直接沿用 v3；服务端的基础起始速度容差约 0.0002，任何
+     * “看起来很小”的额外改写都会累计 offset。有烟花时才按 Grim
+     * fireworksBox 的三轴允许空间裁剪目标速度。
+     */
+    private Vec3d finalizeGlidingVelocity(Vec3d simulatedVelocity) {
+        if (simulatedVelocity == null) {
+            return null;
+        }
+        Vec3d finalVelocity = simulatedVelocity;
+        if (pendingFireworkActive
+            && pendingDesiredVelocity != null
+            && pendingInheritedVelocity != null
+            && pendingCurrentLook != null
+            && pendingPreviousLook != null) {
+            finalVelocity = clampToFireworkBox(
+                pendingDesiredVelocity,
+                pendingInheritedVelocity,
+                simulatedVelocity,
+                pendingCurrentLook,
+                pendingPreviousLook
+            );
+        }
+
+        lastInjected = finalVelocity;
+        ClientPlayerEntity player = mc.player;
+        if (player != null && player.age - lastServerBoxLogAge >= 20) {
+            lastServerBoxLogAge = player.age;
+            System.out.println(String.format(
+                "%s [服务端盒] caller=%s fw=%b want=(%s) v1=(%s) "
+                    + "sim=(%s) final=(%s) look=(%s) prevLook=(%s)",
+                tag, debugCaller, pendingFireworkActive,
+                vec(pendingDesiredVelocity), vec(pendingInheritedVelocity),
+                vec(simulatedVelocity), vec(finalVelocity),
+                vec(pendingCurrentLook), vec(pendingPreviousLook)
+            ));
+        }
+        clearPending();
+        return finalVelocity;
+    }
+
+    private static Vec3d clampToFireworkBox(
+        Vec3d desired,
+        Vec3d inherited,
+        Vec3d simulated,
+        Vec3d currentLook,
+        Vec3d previousLook
+    ) {
+        final double antiTickSkipping = 0.05;
+        double minX = Math.min(-antiTickSkipping, currentLook.x) + Math.min(-antiTickSkipping, previousLook.x);
+        double minY = Math.min(-antiTickSkipping, currentLook.y) + Math.min(-antiTickSkipping, previousLook.y);
+        double minZ = Math.min(-antiTickSkipping, currentLook.z) + Math.min(-antiTickSkipping, previousLook.z);
+        double maxX = Math.max(antiTickSkipping, currentLook.x) + Math.max(antiTickSkipping, previousLook.x);
+        double maxY = Math.max(antiTickSkipping, currentLook.y) + Math.max(antiTickSkipping, previousLook.y);
+        double maxZ = Math.max(antiTickSkipping, currentLook.z) + Math.max(antiTickSkipping, previousLook.z);
+
+        minX = Math.max(-1.7, minX * 1.7);
+        minY = Math.max(-1.7, minY * 1.7);
+        minZ = Math.max(-1.7, minZ * 1.7);
+        maxX = Math.min(1.7, maxX * 1.7);
+        maxY = Math.min(1.7, maxY * 1.7);
+        maxZ = Math.min(1.7, maxZ * 1.7);
+
+        double expandMinX = Math.min(0.0, minX - inherited.x);
+        double expandMinY = Math.min(0.0, minY - inherited.y);
+        double expandMinZ = Math.min(0.0, minZ - inherited.z);
+        double expandMaxX = Math.max(0.0, maxX - inherited.x);
+        double expandMaxY = Math.max(0.0, maxY - inherited.y);
+        double expandMaxZ = Math.max(0.0, maxZ - inherited.z);
+
+        return new Vec3d(
+            MathHelper.clamp(desired.x, simulated.x + expandMinX, simulated.x + expandMaxX),
+            MathHelper.clamp(desired.y, simulated.y + expandMinY, simulated.y + expandMaxY),
+            MathHelper.clamp(desired.z, simulated.z + expandMinZ, simulated.z + expandMaxZ)
+        );
+    }
+
     /** 模块的 {@code SendMovementPacketsEvent.Post}：把静默转头还原回玩家真实视角。 */
     public void onMovementPacketsPost() {
-        if (rotationSnapped && mc.player != null) {
+        if (mc.player == null) {
+            return;
+        }
+        // 移动包已经带着这个朝向发出，它才是服务端下一拍的 previousLook。
+        lastPacketLook = mc.player.getRotationVector().normalize();
+        if (rotationSnapped) {
             mc.player.setYaw(snapOrigYaw);
             mc.player.setPitch(snapOrigPitch);
             rotationSnapped = false;
         }
+    }
+
+    private void clearPending() {
+        pendingDesiredVelocity = null;
+        pendingInheritedVelocity = null;
+        pendingCurrentLook = null;
+        pendingPreviousLook = null;
+        pendingFireworkActive = false;
+    }
+
+    private static String vec(Vec3d value) {
+        return value == null
+            ? "null"
+            : String.format("%.3f,%.3f,%.3f", value.x, value.y, value.z);
     }
 
     /** 还原本 tick 临时开的 noGravity（幂等，多路径调用安全）。 */
