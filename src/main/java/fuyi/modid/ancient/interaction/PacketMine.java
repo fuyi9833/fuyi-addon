@@ -47,6 +47,9 @@ public final class PacketMine {
     /** 除 ping 单程估算外，再给服务端 tick 排程留一拍余量。 */
     private static final int SERVER_TICK_SAFETY = 1;
     private static final int GRIM_BAD_PACKETS_Y = 9178;
+    private static final int GRIM_PUNISHMENT_THRESHOLD = 500;
+    private static final int GRIM_COOLDOWN_RESET_SCORE = 150;
+    private static final int GRIM_RESET_COOLDOWN_TICKS = 6;
 
     private BlockPos target;
     private Direction face;
@@ -54,6 +57,10 @@ public final class PacketMine {
     private boolean started;
     private boolean bypassSent;
     private boolean unbreakable;
+    private boolean grimTargetSeen;
+    private int lastFinishBreakingTick;
+    private int gainedAdvantageCooldown;
+    private int gainedAdvantageMining;
 
     /**
      * 推进一 tick 发包挖掘。
@@ -111,30 +118,16 @@ public final class PacketMine {
             return false;
         }
 
-        // 冷却覆写：保持原版挖掘状态机每 tick 都能推进。
-        if (COOLDOWN_OVERRIDE) {
-            ((IClientPlayerInteractionManagerAccess) client.interactionManager)
-                .setBlockBreakingCooldown(0);
-        }
-
-        /*
-         * 发包挖掘不能替代原版挖掘状态机。每 tick 仍调用
-         * updateBlockBreakingProgress，保证本地方块进度、pending update 和
-         * 服务端方块更新能正常收敛；额外的 STOP 只负责提前触发服务端阈值。
-         */
-        client.interactionManager.updateBlockBreakingProgress(target, face);
-        if (!started && client.interactionManager.isBreakingBlock()) {
-            started = true;
+        if (!started) {
+            started = client.interactionManager.attackBlock(target, face);
+            if (!started) {
+                return false;
+            }
+            onStartingMine(player);
             sendGrimBadPacketsBypass(client, player);
         }
 
         player.swingHand(Hand.MAIN_HAND);
-
-        if (client.world.getBlockState(target).isAir()) {
-            applyCooldownOverride(client);
-            reset();
-            return true;
-        }
 
         ticks++;
         /*
@@ -154,11 +147,12 @@ public final class PacketMine {
         }
 
         for (int i = 0; i < MULTIPLE_PACKETS; i++) {
-            sendBreakPacket(client, target, face);
+            sendPredictiveBreakPacket(client, target, face);
         }
 
         if (client.world.getBlockState(target).isAir()) {
-            applyCooldownOverride(client);
+            onFinishedMining(player, state);
+            applyManagedCooldown(client);
             reset();
             return true;
         }
@@ -204,8 +198,46 @@ public final class PacketMine {
         return unbreakable;
     }
 
+    /** 与 PacketMine 的 PreGameTick 监听对应，和目标是否仍存在无关。 */
+    public void tick(MinecraftClient client, ClientPlayerEntity player) {
+        tickGrimCooldownRecovery(client, player);
+    }
+
     private void sendBreakPacket(MinecraftClient client, BlockPos pos, Direction direction) {
         sendAction(client, PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, pos, direction);
+    }
+
+    /**
+     * 与 SlimefunHelper fast-break 的 sequenced STOP 一致：先在同一序号保护下
+     * 本地预测破坏方块，再发送 STOP。服务端回执后 PendingUpdateManager 会采用
+     * 权威方块状态；若 STOP 被拒，本地幽灵方块会回滚，不会一直卡死。
+     */
+    private boolean sendPredictiveBreakPacket(
+        MinecraftClient client,
+        BlockPos pos,
+        Direction direction
+    ) {
+        if (client.world == null || client.interactionManager == null
+            || client.getNetworkHandler() == null) {
+            return false;
+        }
+
+        try (PendingUpdateManager pending =
+                 ((IClientWorld) client.world)
+                     .invokeGetPendingUpdateManager()
+                     .incrementSequence()) {
+            int sequence = pending.getSequence();
+            client.interactionManager.breakBlock(pos);
+            client.getNetworkHandler().sendPacket(
+                new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK,
+                    pos,
+                    direction,
+                    sequence
+                )
+            );
+            return true;
+        }
     }
 
     /**
@@ -218,14 +250,81 @@ public final class PacketMine {
             return;
         }
         bypassSent = true;
+        grimTargetSeen = target.getY() < 1145;
         BlockPos invalid = new BlockPos(player.getBlockX(), GRIM_BAD_PACKETS_Y, player.getBlockZ());
         sendAction(client, PlayerActionC2SPacket.Action.START_DESTROY_BLOCK, invalid, Direction.DOWN);
     }
 
-    private static void applyCooldownOverride(MinecraftClient client) {
+    private void onStartingMine(ClientPlayerEntity player) {
+        if (!QUICK_MINE || lastFinishBreakingTick == 0) {
+            return;
+        }
+
+        int now = player.age;
+        if (now >= lastFinishBreakingTick + 5) {
+            gainedAdvantageCooldown = (int) (gainedAdvantageCooldown * 0.9D);
+        } else {
+            gainedAdvantageCooldown += 300 - (now - lastFinishBreakingTick) * 50;
+        }
+        gainedAdvantageCooldown = clampGrimScore(gainedAdvantageCooldown);
+    }
+
+    private void onFinishedMining(ClientPlayerEntity player, BlockState state) {
+        lastFinishBreakingTick = player.age;
+        if (!QUICK_MINE || state == null) {
+            return;
+        }
+
+        float delta = state.calcBlockBreakingDelta(player, player.getWorld(), target);
+        if (!(delta > 0.0F) || !Float.isFinite(delta)) {
+            return;
+        }
+
+        int expectedTicks = Math.max(1, (int) Math.ceil(1.0D / delta));
+        int advantage = Math.max(0, expectedTicks - ticks + 1) * 50;
+        gainedAdvantageMining = clampGrimScore(gainedAdvantageMining + advantage);
+    }
+
+    private void tickGrimCooldownRecovery(
+        MinecraftClient client,
+        ClientPlayerEntity player
+    ) {
+        if (!BYPASS_GRIM_BAD_PACKETS || !grimTargetSeen || lastFinishBreakingTick == 0) {
+            return;
+        }
+        if (player.age - lastFinishBreakingTick != GRIM_RESET_COOLDOWN_TICKS) {
+            return;
+        }
+
+        int guard = 0;
+        while (gainedAdvantageCooldown > GRIM_COOLDOWN_RESET_SCORE && guard++ < 16) {
+            BlockPos invalid = new BlockPos(
+                player.getBlockX(),
+                GRIM_BAD_PACKETS_Y,
+                player.getBlockZ()
+            );
+            sendAction(
+                client,
+                PlayerActionC2SPacket.Action.START_DESTROY_BLOCK,
+                invalid,
+                Direction.DOWN
+            );
+            gainedAdvantageCooldown = (int) (gainedAdvantageCooldown * 0.9D);
+        }
+    }
+
+    private static int clampGrimScore(int score) {
+        return Math.max(-1000, Math.min(1000, score));
+    }
+
+    private void applyManagedCooldown(MinecraftClient client) {
         if (COOLDOWN_OVERRIDE && client.interactionManager != null) {
+            int cooldown = gainedAdvantageCooldown > GRIM_PUNISHMENT_THRESHOLD
+                || gainedAdvantageMining > GRIM_PUNISHMENT_THRESHOLD
+                ? 5
+                : COOLDOWN_OVERRIDE_VALUE;
             ((IClientPlayerInteractionManagerAccess) client.interactionManager)
-                .setBlockBreakingCooldown(COOLDOWN_OVERRIDE_VALUE);
+                .setBlockBreakingCooldown(cooldown);
         }
     }
 

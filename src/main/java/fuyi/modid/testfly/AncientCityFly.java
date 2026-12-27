@@ -4441,6 +4441,9 @@ public class AncientCityFly extends Module {
     private void doEnterDigVertical() {
         ClientPlayerEntity p = mc.player;
         if (p == null) return;
+        if (usesPacketMine()) {
+            vertDigPacketMine.tick(mc, p);
+        }
         if (!vertDigStarted) {
             // 离开当前竖井/补给/重新就位时，顺手清掉可能残留的 START 破块状态。
             resetVerticalDigDrivers(true);

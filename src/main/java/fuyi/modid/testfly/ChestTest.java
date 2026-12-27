@@ -573,6 +573,7 @@ public class ChestTest extends Module {
     private int seenSetbacks = 0;
     private int bigSetbacks = 0;
     private int cornerBrakeTicks = 0;   // ★2.6.218 拐点前压速计数
+    private int cornerProbeTicks = 0;
     /** ★2.6.244：上一拍实际注入的速度（起步/换段平滑用，0 = 无历史）。 */
     private double lastInjectedSpeed = 0.0;
     // ★2.6.195（保留）：中等幅度、方向交替的校正检测（反作弊矫正那一类，不属于箱子降落）
@@ -6531,27 +6532,18 @@ public class ChestTest extends Module {
         //   dirSpeed=0.25 到这一步才真的生效。
         boolean cornerBrake = false;
         double cornerDist = 0.0;
-        if (waypoints != null && wpIdx >= 0 && wpIdx < waypoints.size()) {
+        double cornerWindow = 0.0;
+        if (waypoints != null && wpIdx > 0 && wpIdx < waypoints.size() - 1
+                && isDirectionChange(wpIdx)
+                && !isVerticalDir(incomingDir(wpIdx))
+                && !isVerticalDir(segmentDirAt(wpIdx))) {
             var nxtWp = waypoints.get(wpIdx);
-            double dWp = Math.hypot(p.getX() - nxtWp.x, p.getZ() - nxtWp.z);
-            // ★2.6.242（刹车提前量 · 按速度算）：**窗口 = 当前水平速度 × 3（≥2 格）。**
-            //   旧写法写死"距拐点 ≤2 格"。可巡航速度是 1.7 格/拍 —— 2 格 ÷ 1.7 ≈ 1.2 拍，
-            //   减速指令还没发出去人已经冲过拐点了。
-            //   实跑铁证（2026-11-03 21:00:59）：`水平速度=1.678`、离拐点 3/9 还有 5.6 格时
-            //   刹车窗口（2 格）根本没触发 → 直接撞墙 `flyIntoWall -2.5`。
-            //   现在 1.7 格/拍 → 5.1 格就开始减速；速度低时窗口自动收到 2 格，不会乱刹。
-            double hvNow = Math.hypot(p.getVelocity().x, p.getVelocity().z);
-            // ★2.6.246（C）：**提前量下限 4 格。** 2 格在 1.7 格/拍下只有 1.2 拍，来不及建立反向推力；
-            //   4 格 ≥ 2.3 拍，配合 2.6.246-B 的烟花抑制（同一窗口一起放大），减速才真的有作用时间去生效。
-            double window = Math.max(5.0, hvNow * 3.0);
-            if (dWp <= window) {
-                cornerBrake = true;
-                cornerDist = dWp;
-                // ★2.6.243：**按"3 拍走完剩余距离"算，并且给下限。**
-                //   2.6.242 的 `dWp * 0.5` 是 Zeno 收敛：速度 ≈ 剩余距离的一半 → 每拍只走近一半、
-                //   永远差一点点 → 41 拍未动报警(实跑 164 次)、直线来回、同一点反复重规划、停顿掉高度。
-                //   改成"剩余距离 ÷ 3"并夹在 [0.25, 1.7]：既甩不出去，也一定到得了。
-                speed = Math.min(speed, MathHelper.clamp(dWp / 3.0, MIN_STEP, 1.7));
+            cornerDist = Math.hypot(p.getX() - nxtWp.x, p.getZ() - nxtWp.z);
+            double cornerActualH = Math.hypot(p.getVelocity().x, p.getVelocity().z);
+            cornerWindow = Math.max(3.5, cornerActualH * 2.0);
+            cornerBrake = cornerDist <= cornerWindow;
+            if (cornerBrake) {
+                speed = CornerApproach.cornerBrakeSpeed(speed, cornerDist, cornerWindow, true);
             }
         }
         // ★2.6.257（用户 2026-11-05 批准）：**起飞后第一段不许用满速。**
@@ -6587,9 +6579,29 @@ public class ChestTest extends Module {
         engine.law.debugWaypointDistance = Math.hypot(wp.x - from.x, wp.z - from.z);
         engine.dirFly = true;
         engine.dirSpeed = speed;
-        if (cornerBrake && cornerBrakeTicks++ % 10 == 0) {
-            System.out.println(logTag + " ★2.6.241 拐点前压速：距 " + String.format("%.2f", cornerDist)
-                + " 格，指令速度压到 0.25（amountFloor 同步 0.05，不再直接改速度）");
+        if (cornerBrake) {
+            cornerBrakeTicks++;
+            if (++cornerProbeTicks % 5 == 1) {
+                Vec3d actual = p.getVelocity();
+                Vec3d toCorner = waypoints.get(wpIdx).subtract(from);
+                double toLen = Math.hypot(toCorner.x, toCorner.z);
+                double actualH = Math.hypot(actual.x, actual.z);
+                double headingDot = toLen > 1.0e-6 && actualH > 1.0e-6
+                    ? (actual.x * toCorner.x + actual.z * toCorner.z) / (actualH * toLen) : 0.0;
+                double expectedInjected = Math.max(Math.max(speed, engine.law.amountFloor),
+                    GrimElytraEngine.MIN_DIR_SPEED);
+                System.out.println(String.format(logTag
+                    + " [拐点刹车探针] wp=%d/%d dist=%.2f window=%.2f cmd=%.2f floor=%.2f"
+                    + " 注入下限后=%.2f 实际H=%.2f 航向点积=%.2f pos=(%.2f,%.2f,%.2f)"
+                    + " collision=(%b,%b,%b) setbacks=%d/%d",
+                    wpIdx + 1, waypoints.size(), cornerDist, cornerWindow, speed,
+                    engine.law.amountFloor, expectedInjected, actualH, headingDot,
+                    p.getX(), p.getY(), p.getZ(), p.horizontalCollision,
+                    p.verticalCollision, p.isOnGround(), engine.setbackCount,
+                    engine.velocityCorrectionCount));
+            }
+        } else {
+            cornerProbeTicks = 0;
         }
         // ★2.6.155（用户 2026-10-25："悬停在方块旁边时，玩家似乎朝向方块就会受到伤害，背向方块则不会"）：
         //   **把玩家真实朝向从墙上扭开**（pitch 0、yaw 背对最近的实心邻居）。
