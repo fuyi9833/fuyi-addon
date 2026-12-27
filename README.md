@@ -1,1 +1,1 @@
-# fuyi-compromise
+# fuyi addon
