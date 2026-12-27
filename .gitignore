@@ -1,0 +1,9 @@
+.gradle/
+.gradlehome/
+.idea/
+build/
+devtest/
+logs/
+run/
+*.log
+$null
