@@ -1,0 +1,18 @@
+{
+  "required": true,
+  "package": "fuyi.modid.ancient.asm",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "accessors.IVec3d",
+    "accessors.IPlayerMoveC2SPacket",
+    "accessors.IClientPlayerInteractionManagerAccess",
+    "accessors.IPlayerInterectItemC2SPacket",
+    "accessors.ISinglePoolElement",
+    "accessors.NoiseConfigAccessor",
+    "mixin.FlyMixinPlayerEntity",
+    "mixin.FlyMixinLivingEntity"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

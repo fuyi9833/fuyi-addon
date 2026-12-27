@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "fuyi.modid.compat",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "IClientWorld"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

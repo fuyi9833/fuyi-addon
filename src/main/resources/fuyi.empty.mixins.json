@@ -1,0 +1,9 @@
+{
+  "required": true,
+  "package": "fuyi.modid.compat",
+  "compatibilityLevel": "JAVA_21",
+  "client": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
