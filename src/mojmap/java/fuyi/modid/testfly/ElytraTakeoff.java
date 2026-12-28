@@ -2,6 +2,7 @@ package fuyi.modid.testfly;
 
 import fuyi.modid.flight.FireworkUse;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -361,6 +362,20 @@ public final class ElytraTakeoff {
             if (player.getItemBySlot(EquipmentSlot.CHEST).is(Items.ELYTRA)
                     && groundJumpTicks >= GROUND_FORCE_START_TICKS
                     && !sentThisJump) {   // ★2.6.249：这一次起跳还没发过
+                if (!takeoffHeadroomClear(player)) {
+                    if (groundJumpTicks == GROUND_FORCE_START_TICKS) {
+                        BlockPos blocker = firstTakeoffBlocker(player);
+                        System.out.println(TAG + " 地面强制 START 已阻止：头顶起飞净空不足"
+                            + (blocker == null ? "" : "，首个阻挡方块 " + blocker.getX() + ","
+                                + blocker.getY() + "," + blocker.getZ()
+                                + "=" + mc.level.getBlockState(blocker).getBlock())
+                            + " [pos=(" + String.format("%.1f,%.1f,%.1f",
+                                player.getX(), player.getY(), player.getZ()) + ")]"
+                            + "；继续等待净空，绝不对着顶棚发 START");
+                    }
+                    state = State.GROUND;
+                    return state;
+                }
                 groundJumpTicks = 0;
                 sentThisJump = true;      // ★2.6.249：发过就不再重复，等下一次落地
                 if (mc.getConnection() != null) {
@@ -553,6 +568,33 @@ public final class ElytraTakeoff {
         if (mc.options == null) return;
         mc.options.keyJump.setDown(true);
         jumpHeld = true;
+    }
+
+    /** 地面强制 START 前至少要求碰撞箱上方 1.01 格无方块。 */
+    private boolean takeoffHeadroomClear(LocalPlayer player) {
+        return mc.level != null
+            && mc.level.noCollision(player.getBoundingBox().move(0.0, 1.01, 0.0));
+    }
+
+    /** 找出碰撞箱正上方第一层阻挡格，供日志直接定位顶棚。 */
+    private BlockPos firstTakeoffBlocker(LocalPlayer player) {
+        if (mc.level == null) return null;
+        var box = player.getBoundingBox();
+        int minX = (int) Math.floor(box.minX + 1.0E-4);
+        int maxX = (int) Math.floor(box.maxX - 1.0E-4);
+        int minZ = (int) Math.floor(box.minZ + 1.0E-4);
+        int maxZ = (int) Math.floor(box.maxZ - 1.0E-4);
+        int baseY = (int) Math.floor(box.maxY + 0.001);
+        for (int dy = 0; dy <= 1; dy++) {
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    BlockPos at = new BlockPos(x, baseY + dy, z);
+                    var state = mc.level.getBlockState(at);
+                    if (!state.getCollisionShape(mc.level, at).isEmpty()) return at;
+                }
+            }
+        }
+        return null;
     }
 
     private void releaseJump() {

@@ -28,4 +28,5 @@ public class FlyMixinLivingEntity {
         }
         return original.call(instance);
     }
+
 }

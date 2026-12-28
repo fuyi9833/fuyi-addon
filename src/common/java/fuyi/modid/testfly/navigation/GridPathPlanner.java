@@ -55,7 +55,11 @@ public final class GridPathPlanner {
      * 水平离开列即清零；从列外水平进入时按 {@link Space#frontEntry(Cell, Cell)} 重新置位。
      * 终点入边若仍带着这个标记 → 说明最后是从正面进列并一路降下来的，直接判非法。
      */
-    private record Node(Cell cell, int dir, boolean fromFront) {}
+    /**
+     * {@code turnLocked} 表示最后一步刚发生转向。此时下一步只允许沿当前方向直行，
+     * 从搜索树层禁止“相邻两格连续转向”的锯齿路线。
+     */
+    private record Node(Cell cell, int dir, boolean fromFront, boolean turnLocked) {}
     private record Entry(Node node, double g, double f, long order) {}
 
     /** 六方向（顺序固定：+X -X +Z -Z +Y -Y；状态码 = 下标 + 1，同轴正反相邻成对）。 */
@@ -120,7 +124,7 @@ public final class GridPathPlanner {
         this.horizontalRange = horizontalRange;
         this.minY = minY;
         this.maxY = maxY;
-        Node root = new Node(start, 0, false);
+        Node root = new Node(start, 0, false, false);
         if (goals.isEmpty() || !space.loaded(start) || !space.clear(start)) {
             result = new Result(Status.UNREACHABLE, List.of(), 0);
         } else {
@@ -264,7 +268,10 @@ public final class GridPathPlanner {
                     continue;
                 }
                 boolean fromFront = childFromFront(cur.node(), n);
-                Node child = new Node(n, i + 1, fromFront);
+                int childDir = i + 1;
+                boolean turnNow = cur.node().dir() != 0 && childDir != cur.node().dir();
+                if (cur.node().turnLocked() && turnNow) continue;
+                Node child = new Node(n, childDir, fromFront, turnNow);
                 if (closed.contains(child) || !space.clear(n) || !space.edgeClear(c, n)) continue;
                 // 走廊净空：不满足「垂直截面上离任何方块足够远」的边一律不走（豁免区由实现放行）。
                 if (!space.corridorClear(c, n)) continue;

@@ -1884,7 +1884,7 @@ public final class CitySupplyPack {
             return Status.STOP;
         }
         throwCooldown = 4;
-        int selected = p.getInventory().getSelectedSlot();
+        int selected = DV.of(McApi.class).getSelectedSlot(p.getInventory());
         if (bottleSlot <= 8) {
             // 瓶子已在快捷栏：只动"选中哪一格"，零物品搬运
             if (bottleSlot != selected) {

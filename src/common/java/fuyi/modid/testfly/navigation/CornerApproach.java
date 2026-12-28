@@ -82,6 +82,18 @@ public final class CornerApproach {
     /** 注入速度上限（对应引擎 dirSpeed 上限）。 */
     public static final double MAX_STEP = 1.7;
 
+    /**
+     * 按拐点前剩余距离平滑收速。引擎实际步长最低为 MIN_STEP，因此目标从 MAX_STEP
+     * 线性降至 MIN_STEP；转向以外的航段不使用此曲线。
+     */
+    public static double cornerBrakeSpeed(double speed, double distance, double window, boolean turn) {
+        if (!turn || distance > window) return speed;
+        double span = Math.max(1.0e-9, window - TURN_ARRIVE);
+        double progress = Math.max(0.0, Math.min(1.0, (distance - TURN_ARRIVE) / span));
+        double ceiling = MIN_STEP + (MAX_STEP - MIN_STEP) * progress;
+        return Math.max(MIN_STEP, Math.min(speed, ceiling));
+    }
+
     /** 实际使用的对齐窗口：用户设置可以更严，但不能小于和平飞步长配套的 {@link #MIN_ALIGN_TOL}。 */
     public static double effectiveAlignTol(double wantedAlignTol) {
         return Math.max(wantedAlignTol, MIN_ALIGN_TOL);

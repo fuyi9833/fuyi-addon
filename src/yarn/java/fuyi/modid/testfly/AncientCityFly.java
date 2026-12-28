@@ -839,7 +839,7 @@ public class AncientCityFly extends Module {
         takeoff.disarm(mc.player);   // ★2.3.17：收起飞组件（松我们自己按下的跳键）
         flight.releaseKeys(mc);
         if (mc.player != null) {
-            mc.player.stopGliding();
+            DV.of(McApi.class).stopGliding(mc.player);
             mc.player.setNoGravity(false);
         }
         // ★2.3.31（用户原话："关闭古城飞行时，不要切换到铠甲"）：**不脱鞘翅、不换胸甲**。
@@ -2696,10 +2696,7 @@ public class AncientCityFly extends Module {
     private void enterRecover(String reason) {
         takeoff.disarm(mc.player);
         flight.releaseKeys(mc);
-        // 这是可恢复状态，不是致命停止。使用 phaseFailed 红字而不是锁死的 errorLatched，
-        // 进入“恢复中”或后续下挖阶段后可以自动清除。
-        HudStatus.fail("自动恢复中：" + reason);
-        System.out.println("[古城飞行] 滑翔/降落交接进入恢复：" + reason);
+        hudError(reason);
         entryLandingHandedOff = false;   // ★2.6.190：复位入城落地段接管标志，恢复回 ENTER_FLY 不再误重入
         recoverTicks = 0;
         phase = Phase.RECOVER;
@@ -2718,20 +2715,18 @@ public class AncientCityFly extends Module {
             takeoff.disarm(p);
             waitTicks = 0;
             phase = Phase.ENTER_FLY;
-            HudStatus.clear();
             System.out.println("[古城飞行] 恢复成功：已重新张鞘翅 → 回到入城飞行（继续飞往古城）");
             return;
         }
         // ② 已落地：就近进下挖，或重新起飞飞往目标列
         if (p.isOnGround()) {
-            double hz = horizontalDistanceToEntryColumn(p);
+            double hz = Math.hypot(p.getX() - (currentCity.getX() + 0.5), p.getZ() - (currentCity.getZ() + 0.5));
             if (hz <= AT_TARGET_ON_GROUND_RADIUS) {
                 flight.releaseKeys(mc);
                 enterDigChestDone = false;
                 enterDigChestTries = 0;
                 waitTicks = 0;
                 phase = Phase.ENTER_DIG;
-                HudStatus.clear();
                 System.out.println("[古城飞行] 恢复：人已落在目标上（距目标列 "
                     + String.format("%.1f", hz) + " 格 ≤ " + (int) AT_TARGET_ON_GROUND_RADIUS
                     + "）→ 直接进入下挖（落地即交接）");
@@ -3698,14 +3693,13 @@ public class AncientCityFly extends Module {
         //   一个字都不提鞘翅（"落地即交接"）。
         //   判据里的 8 格是**我定的**：够覆盖落点横向偏差，又不会把"掉在半路"当成已到达。
         if (!p.isGliding()) {
-            double hz = horizontalDistanceToEntryColumn(p);
+            double hz = Math.hypot(p.getX() - (currentCity.getX() + 0.5), p.getZ() - (currentCity.getZ() + 0.5));
             if (p.isOnGround() && hz <= AT_TARGET_ON_GROUND_RADIUS) {
                 flight.releaseKeys(mc);
                 waitTicks = 0;
                 enterDigChestDone = false;      // ★2.3.40 ⑤：与"飞到并落地"同一条出口
                 enterDigChestTries = 0;
                 phase = Phase.ENTER_DIG;
-                HudStatus.clear();
                 System.out.println("[古城飞行] 滑翔中断但人已落在目标上（距目标列 "
                     + String.format("%.1f", hz) + " 格 ≤ " + (int) AT_TARGET_ON_GROUND_RADIUS
                     + "，y=" + String.format("%.1f", p.getY()) + "）→ **不再张鞘翅**，直接进入下挖（落地即交接）");
@@ -3721,7 +3715,7 @@ public class AncientCityFly extends Module {
             }
             waitTicks++;
             if (waitTicks > 200) {
-                enterRecover("入城降落阶段 200 tick 未重新进入滑翔"
+                enterRecover("滑翔中断后无法重新张开鞘翅"
                     + (takeoff.failReason().isEmpty() ? "" : "（" + takeoff.failReason() + "）"));
             }
             return;
@@ -3835,27 +3829,6 @@ public class AncientCityFly extends Module {
         return columnTopBlock(vertDigColumn.getX(), vertDigColumn.getZ());
     }
 
-    /**
-     * 入城降落、恢复和下挖共用的唯一目标列。
-     *
-     * <p>此前恢复逻辑错误地拿 {@code currentCity} 城中心当“目标列”，导致：
-     * 城中心落地被误判为到达竖井；真正落在竖井列上时又因距城中心较远被误判为
-     * 未到达并重新起飞。这里统一解析实际竖井列，只有实际列不可用时才退回城中心。
-     */
-    private double horizontalDistanceToEntryColumn(ClientPlayerEntity p) {
-        BlockPos target = entryLandingShaftTop(p);
-        if (target == null) target = enterShaftColumn;
-        if (target == null && chestQueue != null && !chestQueue.isEmpty()) {
-            target = chestQueue.get(0);
-        }
-        if (target == null) target = currentCity;
-        if (p == null || target == null) return Double.POSITIVE_INFINITY;
-        return Math.hypot(
-            p.getX() - (target.getX() + 0.5),
-            p.getZ() - (target.getZ() + 0.5)
-        );
-    }
-
     /** ★2.6.112：驱动入城落地段；收工后按是否落地决定进下挖还是交回 ElytraFlight 兜底。 */
     private void driveEntryLanding(ClientPlayerEntity p) {
         ChestTest ex = executor();
@@ -3885,33 +3858,37 @@ public class AncientCityFly extends Module {
             entryLandingHandedOff = false;
             entryLandingTicks = 0;
             flight.releaseKeys(mc);
-            BlockPos top = entryLandingShaftTop(p);
-            double hz = (p == null || top == null) ? 99
-                : Math.hypot(p.getX() - (top.getX() + 0.5), p.getZ() - (top.getZ() + 0.5));
-            double targetFootY = top == null ? Double.NaN : top.getY() + 1.0;
-            boolean correctColumn = p != null && top != null && hz <= 2.5;
-            boolean nearTargetY = p != null
-                && p.getY() >= targetFootY - 0.15
-                && p.getY() <= targetFootY + 2.5;
-            // 落地判定必须同时使用真正的竖井列与最终脚底高度，不能因为 onGround=true
-            // 就无条件接受城中心附近的落点。
-            if (correctColumn && (p.isOnGround() || nearTargetY)) {
+            if (p != null && p.isOnGround()) {
                 waitTicks = 0;
                 enterDigChestDone = false;      // 与"飞到并落地"同一条出口
                 enterDigChestTries = 0;
                 phase = Phase.ENTER_DIG;
-                HudStatus.clear();
-                System.out.println("[古城飞行] 入城落地段收工：已到实际竖井列 " + fmt(p.getBlockPos())
-                    + "（水平偏 " + String.format("%.2f", hz) + "，onGround=" + p.isOnGround()
-                    + "）→ 开始下挖竖井（本段全程未使用俯冲/落地水）");
+                System.out.println("[古城飞行] 入城落地段收工：人已落地 " + fmt(p.getBlockPos())
+                    + " → 开始下挖竖井（本段全程未使用俯冲/落地水）");
             } else {
-                System.out.println("[古城飞行] 入城落地段收工但不在实际竖井落点（pos="
-                    + (p == null ? "?" : fmt(p.getBlockPos()))
-                    + "，水平偏 " + String.format("%.2f", hz)
-                    + "，y=" + (p == null ? "?" : String.format("%.2f", p.getY()))
-                    + "，onGround=" + (p != null && p.isOnGround())
-                    + "）→ 进入恢复交接，不再盲目重新张开鞘翅");
-                enterRecover("入城落地段未落到实际竖井列");
+                // ★2.6.139（实跑 21:07:12 铁证：落地段已经"落到 B 上方"收工了，这里却因为 isOnGround=false
+                //   判"未落地"→ 交回 ElytraFlight → 又发 START_FALL_FLYING 弹出去 → 再掉下来 → 反复）：
+                //   **只要人站在竖井列顶端那一格上方（水平偏 ≤2.5、脚高与目标差 ≤2 格），就算落地成功**，
+                //   不再要求 onGround（A→C→D→B 走完时人本来就悬在方块上方 0.4 格）。
+                BlockPos top = entryLandingShaftTop(p);
+                double hz = (p == null || top == null) ? 99
+                    : Math.hypot(p.getX() - (top.getX() + 0.5), p.getZ() - (top.getZ() + 0.5));
+                double targetFootY = top == null ? Double.NaN : top.getY() + 1.0;
+                boolean atTop = p != null && top != null && hz <= 2.5
+                    && p.getY() >= targetFootY - 0.15
+                    && p.getY() <= targetFootY + 1.25;
+                if (atTop) {
+                    waitTicks = 0;
+                    enterDigChestDone = false;
+                    enterDigChestTries = 0;
+                    phase = Phase.ENTER_DIG;
+                    System.out.println("[古城飞行] 入城落地段收工：人已在竖井列顶端 " + fmt(p.getBlockPos())
+                        + "（水平偏 " + String.format("%.2f", hz) + " 格）→ 开始下挖竖井（不再交回 ElytraFlight）");
+                } else {
+                    System.out.println("[古城飞行] 入城落地段收工但人未落地（y="
+                        + (p == null ? "?" : String.format("%.1f", p.getY()))
+                        + "）→ 回到 ElytraFlight 原路兜底（本城不再接管）");
+                }
             }
             return;
         }
@@ -4466,6 +4443,9 @@ public class AncientCityFly extends Module {
     private void doEnterDigVertical() {
         ClientPlayerEntity p = mc.player;
         if (p == null) return;
+        if (usesPacketMine()) {
+            vertDigPacketMine.tick(mc, p);
+        }
         if (!vertDigStarted) {
             // 离开当前竖井/补给/重新就位时，顺手清掉可能残留的 START 破块状态。
             resetVerticalDigDrivers(true);
@@ -5621,7 +5601,7 @@ public class AncientCityFly extends Module {
             for (int k = 0; k < 9; k++) {
                 if (p.getInventory().getStack(k).isEmpty()) { hb = k; break; }
             }
-            if (hb < 0) hb = p.getInventory().getSelectedSlot();
+            if (hb < 0) hb = DV.of(McApi.class).getSelectedSlot(p.getInventory());
             mc.interactionManager.clickSlot(syncId, fuyi.modid.supply.SlotUtil.screenSlot(src), hb,
                 SlotActionType.SWAP, p);
             src = hb;

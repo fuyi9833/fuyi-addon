@@ -2424,7 +2424,7 @@ public final class CitySupplyRunner {
                 + "：副手=" + offhandDesc(p)
                 + "，主手=" + ((main == null || main.isEmpty())
                     ? "空" : BuiltInRegistries.ITEM.getKey(main.getItem()).getPath() + "×" + main.getCount())
-                + "，选中快捷栏=" + p.getInventory().getSelectedSlot()
+                + "，选中快捷栏=" + DV.of(McApi.class).getSelectedSlot(p.getInventory())
                 + "，背包图腾=" + p.getInventory().countItem(Items.TOTEM_OF_UNDYING);
         System.out.println("[fuyi][" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss")) + "] " + msg);
         AutoVaultLogFile.log(msg);
