@@ -8,4 +8,9 @@ pluginManagement {
     }
 }
 
+plugins {
+    // 缺少目标版本 JDK 时由 Gradle 自动下载对应工具链，避免写死本机 JDK 路径
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
+}
+
 rootProject.name = "meteor-addon-1.21.8"
